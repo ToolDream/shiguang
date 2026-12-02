@@ -179,10 +179,16 @@ type SettingsState = object
   activeTab: SettingsTab
   transfer: TransferUi
   dark: bool
+
+func snapshotSettings(model: SettingsState): SettingsState =
+  # Nim copies the value fields (including sequences); callbacks belong only to the rendered view.
+  result = model
+  result.transfer.onAction = nil
+
 let Settings* = defineComponent[tuple[], State[SettingsState]]("Settings",
   proc(ctx: MountContext, props: tuple[]): State[SettingsState] =
     ctx.state(SettingsState(chord: sg_hotkey(), startup: sg_startup_state(),
-      updates: updateSnapshot(), dark: sg_settings_dark() != 0)),
+      updates: updateSnapshot(), dark: sg_settings_dark() != 0), snapshot = snapshotSettings),
   proc(ctx: ComponentContext, props: tuple[], session: State[SettingsState]): UiDescription =
     let model = ctx.value(session)
     trayState = proc(ready: bool) =

@@ -6,9 +6,18 @@
 #define SG_RECORD_MESSAGE (WM_APP + 20)
 #define SG_TRAY_MESSAGE (WM_APP + 21)
 #define SG_UPDATE_MESSAGE (WM_APP + 22)
+#define SG_TRANSFER_MESSAGE (WM_APP + 24)
 
 int sg_start(void);  // 0 started, 1 already running, -1 fatal error
 void sg_stop(void);
+int sg_sharing_ensure(void);
+char *sg_sharing_state(void);
+char *sg_sharing_control(const char *request_json);
+void sg_sharing_free(void *ptr);
+int sg_sharing_export(const char *item_id);
+int sg_sharing_copy_text(const char *utf8);
+int sg_sharing_edit_key(char key[65]);
+int sg_sharing_random_key(char out[65]);
 int sg_bind_settings(HWND window);
 void sg_settings_caption(int close);
 void sg_style_settings(void);

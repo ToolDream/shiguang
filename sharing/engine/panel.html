@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>拾光 · 跨设备共享</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:#f2f6fb;
+  --bg-accent:#e8f1fb;
+  --surface:#ffffff;
+  --surface-sub:#f7fafd;
+  --surface-head:#f3f7fc;
+  --border:#dce5f0;
+  --border-strong:#c6d5e6;
+  --text:#1f3045;
+  --text-muted:#54677d;
+  --brand:#266fb4;
+  --brand-hover:#1d5c99;
+  --brand-soft:#e6f0fb;
+  --brand-ink:#1a558c;
+  --ok-bg:#e7f6ef;
+  --ok-bd:#c4e4d4;
+  --ok-ink:#1c6b52;
+  --warn-bg:#fef4e6;
+  --warn-bd:#f1d5ac;
+  --warn-ink:#94520c;
+  --err-bg:#fdeeed;
+  --err-bd:#efc3be;
+  --err-ink:#b4382c;
+  --muted-bg:#edf2f7;
+  --muted-ink:#4c5f75;
+  --shadow:0 2px 10px rgba(27,57,90,.05);
+  --focus:#2b73b7;
+  --radius:14px;
+  --radius-sm:9px;
+  font:15px/1.55 "Noto Sans CJK SC","PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#0e1520;
+    --bg-accent:#142234;
+    --surface:#16202e;
+    --surface-sub:#1b2738;
+    --surface-head:#1e2c40;
+    --border:#2a3a4f;
+    --border-strong:#3a4f6b;
+    --text:#e6eef8;
+    --text-muted:#9bb0c7;
+    --brand:#2976bc;
+    --brand-hover:#3486d0;
+    --brand-soft:#19314a;
+    --brand-ink:#8ac4f4;
+    --ok-bg:#143028;
+    --ok-bd:#215445;
+    --ok-ink:#7bd8b6;
+    --warn-bg:#332514;
+    --warn-bd:#5c411d;
+    --warn-ink:#f2be76;
+    --err-bg:#361b1b;
+    --err-bd:#65302d;
+    --err-ink:#f59c93;
+    --muted-bg:#223044;
+    --muted-ink:#b3c4d6;
+    --shadow:0 4px 16px rgba(0,0,0,.28);
+    --focus:#6db5f0;
+  }
+}
+*{box-sizing:border-box}
+[hidden]{display:none !important}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);min-height:100%}
+body{padding:clamp(12px,2.5vw,24px)}
+.shell{max-width:70rem;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.skip-link{position:absolute;left:-9999px;top:0}
+.skip-link:focus{left:12px;top:12px;z-index:20;background:var(--brand);color:#fff;padding:8px 12px;border-radius:8px;text-decoration:none}
+
+/* Header */
+.topbar{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:16px 20px;
+  box-shadow:var(--shadow);
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  flex-wrap:wrap;
+}
+.brand{display:flex;align-items:flex-start;gap:13px;min-width:0;flex:1 1 22rem}
+.brand-logo{width:38px;height:38px;flex:0 0 38px;display:block;border-radius:9px}
+.brand h1{margin:0;font-size:1.25rem;line-height:1.25;letter-spacing:-.01em}
+.brand p{margin:4px 0 0;font-size:.86rem;color:var(--text-muted)}
+.controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#status{
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  font-size:.86rem;
+  font-weight:600;
+  padding:6px 12px;
+  border-radius:999px;
+  background:var(--muted-bg);
+  color:var(--muted-ink);
+  border:1px solid var(--border);
+  max-width:100%;
+  overflow-wrap:anywhere;
+}
+#status[data-state="on"]{background:var(--ok-bg);border-color:var(--ok-bd);color:var(--ok-ink)}
+#status[data-state="pending"]{background:var(--warn-bg);border-color:var(--warn-bd);color:var(--warn-ink)}
+#status[data-state="off"]{background:var(--muted-bg);border-color:var(--border);color:var(--muted-ink)}
+
+#error{
+  margin:0;
+  padding:10px 14px;
+  border-radius:10px;
+  background:var(--err-bg);
+  border:1px solid var(--err-bd);
+  color:var(--err-ink);
+  font-size:.9rem;
+  font-weight:500;
+  overflow-wrap:anywhere;
+}
+#error:empty{display:none}
+
+/* Layout Grid */
+.layout{
+  display:grid;
+  grid-template-columns:minmax(0,1.42fr) minmax(0,1fr);
+  gap:16px;
+  align-items:start;
+}
+.col{display:flex;flex-direction:column;gap:16px;min-width:0}
+@media (max-width:920px){
+  .layout{grid-template-columns:minmax(0,1fr)}
+}
+
+/* Cards */
+.card{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:16px 18px;
+  box-shadow:var(--shadow);
+  min-width:0;
+}
+.card[hidden]{display:none}
+.card-head{
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:10px;
+  flex-wrap:wrap;
+  margin-bottom:6px;
+}
+.card h2{margin:0;font-size:1.05rem;line-height:1.3;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill-count{
+  font-size:.76rem;
+  font-weight:700;
+  padding:2px 8px;
+  border-radius:999px;
+  background:var(--brand-soft);
+  color:var(--brand-ink);
+}
+.hint{margin:0 0 12px;font-size:.84rem;color:var(--text-muted);overflow-wrap:anywhere}
+small{display:block;font-size:.82rem;color:var(--text-muted)}
+
+/* Controls & Accessibility */
+button,input,select{font:inherit;color:inherit}
+button{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  min-height:36px;
+  padding:6px 13px;
+  border-radius:8px;
+  border:1px solid var(--border-strong);
+  background:var(--surface);
+  color:var(--text);
+  font-size:.88rem;
+  font-weight:600;
+  cursor:pointer;
+}
+button:hover:not(:disabled){background:var(--surface-head)}
+button:disabled{opacity:.6;cursor:not-allowed}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+}
+.btn-primary{
+  background:var(--brand);
+  border-color:var(--brand);
+  color:#fff;
+}
+.btn-primary:hover:not(:disabled){background:var(--brand-hover);border-color:var(--brand-hover)}
+.btn-soft-danger{
+  background:var(--err-bg);
+  border-color:var(--err-bd);
+  color:var(--err-ink);
+  min-height:32px;
+  padding:4px 10px;
+  font-size:.8rem;
+}
+.btn-danger{
+  background:#c74739;
+  border-color:#b13a2d;
+  color:#fff;
+  min-height:32px;
+  padding:4px 12px;
+  font-size:.8rem;
+}
+.btn-danger:hover:not(:disabled){background:#ae382b}
+.btn-subtle{
+  background:var(--surface-sub);
+  border-color:var(--border-strong);
+  color:var(--text);
+  min-height:32px;
+  padding:4px 10px;
+  font-size:.8rem;
+}
+
+label{display:block;font-size:.86rem;font-weight:500;margin-top:10px}
+input:not([type=checkbox]),select{
+  display:block;
+  width:100%;
+  margin-top:5px;
+  min-height:38px;
+  padding:7px 10px;
+  border-radius:8px;
+  border:1px solid var(--border-strong);
+  background:var(--surface-sub);
+  color:var(--text);
+}
+input[readonly]{opacity:.9;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.84rem}
+.check-label{
+  display:flex;
+  align-items:flex-start;
+  gap:8px;
+  margin:12px 0;
+  cursor:pointer;
+  font-weight:500;
+}
+.check-label input[type=checkbox]{
+  width:18px;
+  height:18px;
+  margin:2px 0 0;
+  flex:0 0 18px;
+  accent-color:var(--brand);
+}
+.btn-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+code{
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  font-size:.84rem;
+  overflow-wrap:anywhere;
+}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.code-box{
+  display:block;
+  padding:9px 11px;
+  border-radius:9px;
+  background:var(--surface-sub);
+  border:1px solid var(--border);
+  line-height:1.6;
+  margin:6px 0;
+}
+
+/* Outgoing Queue */
+#outgoing{display:flex;flex-direction:column;gap:12px}
+.empty-box{
+  padding:14px;
+  border-radius:10px;
+  border:1px dashed var(--border-strong);
+  background:var(--surface-sub);
+  color:var(--text-muted);
+  font-size:.86rem;
+}
+.out-group{
+  border:1px solid var(--border);
+  border-radius:11px;
+  background:var(--surface);
+  overflow:hidden;
+}
+.out-group-head{
+  padding:10px 13px;
+  background:var(--surface-head);
+  border-bottom:1px solid var(--border);
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:10px;
+  flex-wrap:wrap;
+}
+.out-file-name{
+  font-weight:700;
+  font-size:.92rem;
+  min-width:0;
+  overflow-wrap:anywhere;
+  word-break:break-word;
+}
+.out-file-meta{
+  font-size:.78rem;
+  color:var(--text-muted);
+  white-space:nowrap;
+  flex-shrink:0;
+}
+.out-rows{display:flex;flex-direction:column}
+.out-row{
+  padding:11px 13px;
+  border-top:1px solid var(--border);
+  display:flex;
+  flex-direction:column;
+  gap:7px;
+}
+.out-row:first-child{border-top:none}
+.out-row-top{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  flex-wrap:wrap;
+}
+.out-target-info{
+  display:flex;
+  align-items:center;
+  gap:7px;
+  flex-wrap:wrap;
+  min-width:0;
+  flex:1 1 12rem;
+}
+.out-device{
+  font-weight:600;
+  font-size:.88rem;
+  min-width:0;
+  overflow-wrap:anywhere;
+  word-break:break-word;
+}
+.out-pin{
+  font-size:.76rem;
+  padding:2px 7px;
+  border-radius:5px;
+  background:var(--surface-sub);
+  border:1px solid var(--border);
+  color:var(--text-muted);
+  white-space:nowrap;
+}
+.badge{
+  display:inline-flex;
+  align-items:center;
+  font-size:.76rem;
+  font-weight:700;
+  padding:2px 9px;
+  border-radius:999px;
+  white-space:nowrap;
+}
+.st-sending{background:var(--brand-soft);color:var(--brand-ink)}
+.st-waiting{background:var(--muted-bg);color:var(--muted-ink)}
+.st-confirming{background:var(--warn-bg);color:var(--warn-ink)}
+.st-received{background:var(--ok-bg);color:var(--ok-ink)}
+.st-unavailable{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-bd)}
+.st-cancelled{background:var(--muted-bg);color:var(--text-muted)}
+.st-error{background:var(--err-bg);color:var(--err-ink)}
+
+.out-progress{display:flex;flex-direction:column;gap:5px}
+.out-progress[hidden]{display:none}
+.out-progress-meta{
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  gap:8px;
+  flex-wrap:wrap;
+  font-size:.8rem;
+  color:var(--text-muted);
+}
+.out-track{
+  height:7px;
+  border-radius:999px;
+  background:var(--brand-soft);
+  overflow:hidden;
+  position:relative;
+}
+.out-fill{
+  height:100%;
+  border-radius:999px;
+  background:linear-gradient(90deg,#398ed0,#2265ac);
+  transition:width .25s ease;
+}
+.out-track.indeterminate .out-fill{
+  width:38%;
+  animation:sg-indet 1.4s ease-in-out infinite;
+}
+@keyframes sg-indet{
+  0%{transform:translateX(-110%)}
+  100%{transform:translateX(280%)}
+}
+@media (prefers-reduced-motion:reduce){
+  .out-track.indeterminate .out-fill{animation:none;width:100%;opacity:.45}
+}
+.out-note{margin:0;font-size:.8rem;color:var(--text-muted);overflow-wrap:anywhere}
+.out-note.warn{color:var(--warn-ink)}
+.out-note.err{color:var(--err-ink)}
+
+.confirm-box{
+  padding:9px 11px;
+  border-radius:9px;
+  background:var(--err-bg);
+  border:1px solid var(--err-bd);
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  flex-wrap:wrap;
+}
+.confirm-box[hidden]{display:none}
+.confirm-msg{margin:0;font-size:.8rem;color:var(--err-ink);flex:1 1 13rem;line-height:1.45;overflow-wrap:anywhere}
+.confirm-btns{display:flex;gap:8px;flex-wrap:wrap}
+
+/* Inbox */
+#inbox{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+#inbox li{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  flex-wrap:wrap;
+  padding:10px 12px;
+  border-radius:10px;
+  border:1px solid var(--border);
+  background:var(--surface-sub);
+  overflow-wrap:anywhere;
+}
+#inbox li.inbox-empty{color:var(--text-muted);border-style:dashed;font-size:.86rem}
+.inbox-info{min-width:0;flex:1 1 12rem}
+.inbox-name{font-weight:600;font-size:.9rem;overflow-wrap:anywhere;word-break:break-word}
+.inbox-size{font-size:.8rem;color:var(--text-muted);margin-top:2px}
+.inbox-action{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  min-height:34px;
+  padding:5px 12px;
+  border-radius:8px;
+  background:var(--brand-soft);
+  border:1px solid var(--border-strong);
+  color:var(--brand-ink);
+  font-size:.84rem;
+  font-weight:600;
+  text-decoration:none;
+  white-space:nowrap;
+}
+.inbox-action:hover{filter:brightness(.97)}
+
+/* Peers & Near */
+#near{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+#peers{display:flex;flex-direction:column;gap:10px}
+.peer-card{
+  margin:0;
+  padding:11px 13px;
+  border-radius:10px;
+  border:1px solid var(--border);
+  background:var(--surface-sub);
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+}
+.peer-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.peer-meta{font-size:.86rem;font-weight:600;overflow-wrap:anywhere;word-break:break-word;flex:1 1 10rem}
+.peer-pin{font-size:.78rem;color:var(--text-muted);overflow-wrap:anywhere;word-break:break-all}
+.peer-status{font-size:.82rem;color:var(--text-muted);overflow-wrap:anywhere}
+
+#addresses{margin:6px 0 0;font-size:.84rem;color:var(--text-muted);overflow-wrap:anywhere}
+.verify-box{margin-top:10px;padding:9px 11px;border-radius:9px;background:var(--surface-sub);border:1px solid var(--border)}
+.verify-box code{display:block;margin-top:4px;font-weight:600}
+#relaytools{margin-top:10px;padding:10px 12px;border-radius:9px;background:var(--surface-sub);border:1px solid var(--border)}
+
+.notice-bar{
+  padding:11px 15px;
+  border-radius:11px;
+  background:var(--bg-accent);
+  border:1px solid var(--border);
+  font-size:.82rem;
+  color:var(--text-muted);
+  margin:0;
+}
+
+@media (max-width:520px){
+  body{padding:10px}
+  .topbar,.card{padding:13px 14px;border-radius:12px}
+  .controls{width:100%;justify-content:space-between}
+  .confirm-btns{width:100%}
+  .confirm-btns button{flex:1}
+  .inbox-action{width:100%}
+}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到主要内容</a>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-logo" viewBox="0 0 128 128" width="38" height="38" aria-hidden="true">
+        <defs>
+          <linearGradient id="sg-panel-blue" x1="0" y1="0" x2="1" y2="1">
+            <stop stop-color="#398ed0"/>
+            <stop offset="1" stop-color="#2265ac"/>
+          </linearGradient>
+        </defs>
+        <rect width="128" height="128" rx="29.333" fill="url(#sg-panel-blue)"/>
+        <path d="M60 22 C65 48 73 56 99 61 C73 66 65 74 60 100 C55 74 47 66 21 61 C47 56 55 48 60 22Z" fill="#fff"/>
+        <circle cx="100" cy="26" r="8" fill="#fff"/>
+      </svg>
+      <div>
+        <h1>跨设备共享</h1>
+        <p>开启后，电脑上完成的截图和新复制的普通文件会自动发送给已批准的设备。手机仅在拾光位于前台时接收；返回应用会补收。</p>
+      </div>
+    </div>
+    <div class="controls">
+      <b id="status" role="status" aria-live="polite" data-state="off">读取中…</b>
+      <button id="power" type="button">读取状态…</button>
+    </div>
+  </header>
+
+  <p id="error" role="alert"></p>
+
+  <main id="main-content" class="layout">
+    <div class="col">
+      <section class="card" aria-labelledby="outgoing-title">
+        <div class="card-head">
+          <h2 id="outgoing-title">发送队列 <span id="outgoingCount" class="pill-count">0 项</span></h2>
+        </div>
+        <p class="hint">按文件与目标设备显示当前状态。入队不等于送达，仅在对方确认收妥后标记完成；取消仅停止选定目标，无法撤回对方已收到的文件。</p>
+        <div id="outgoing" aria-live="polite"></div>
+      </section>
+
+      <section class="card" aria-labelledby="inbox-title">
+        <div class="card-head">
+          <h2 id="inbox-title">收件箱 <span id="inboxCount" class="pill-count">0 项</span></h2>
+        </div>
+        <p class="hint">保留 7 天，收发合计最多 128 项。已配对局域网不设单件大小上限，需有足够磁盘空间。公网直连和中继每件最多 32 MiB，公网收发合计 256 MiB。下载或系统分享以长期保留。</p>
+        <ul id="inbox"></ul>
+      </section>
+    </div>
+
+    <div class="col">
+      <section class="card" aria-labelledby="peers-title">
+        <div class="card-head">
+          <h2 id="peers-title">已批准设备 <span id="peersCount" class="pill-count">0 台</span></h2>
+        </div>
+        <p class="hint">仅向已互批设备投递。无需开启网络即可随时撤销单台设备授权。</p>
+        <div id="peers"></div>
+      </section>
+
+      <section class="card" aria-labelledby="mine-title">
+        <div class="card-head">
+          <h2 id="mine-title">我的设备</h2>
+        </div>
+        <small>请在两台设备上分别批准对方。请当面或通过可信渠道核对完整指纹，不要只看名称或地址。</small>
+        <code id="mine" class="code-box"></code>
+        <p id="addresses" class="mono"></p>
+      </section>
+
+      <section id="pair" class="card" aria-labelledby="pair-title" hidden>
+        <div class="card-head">
+          <h2 id="pair-title">连接设备</h2>
+        </div>
+        <p class="hint">首次互批后，请先等待「上次同步」再复制。之前的文件不会补发给新配对；完成首次同步后可离线补收。</p>
+        <small>附近设备（点选填入，不会自动批准）：</small>
+        <div id="near"></div>
+
+        <label for="mode">连接方式
+          <select id="mode">
+            <option value="lan">同一局域网</option>
+            <option value="direct">公网 IP 直连</option>
+            <option value="relay">自建中继</option>
+          </select>
+        </label>
+        <label for="addr">对端 IP:端口；中继填中继地址，公网只接受连接的一端可留空
+          <input id="addr" placeholder="192.168.1.20:43751" autocomplete="off">
+        </label>
+        <label for="pin">另一台设备显示的公钥指纹
+          <input id="pin" maxlength="64" autocomplete="off">
+        </label>
+        <label for="key">双方相同的共享密钥（局域网可留空）
+          <input id="key" type="password" autocomplete="off" maxlength="64">
+        </label>
+        <div class="btn-row">
+          <button id="generate" type="button">生成并显示新密钥</button>
+        </div>
+        <div id="relaytools" hidden>
+          <button id="derive" type="button">派生中继准入值</button>
+          <label for="permit">只将此准入值交给中继管理员，不要交出共享密钥
+            <input id="permit" readonly>
+          </label>
+        </div>
+        <div class="verify-box">
+          <small>待核验的完整对端指纹（每组 8 位）</small>
+          <code id="verifyPin">请先填写指纹</code>
+        </div>
+        <label class="check-label" for="checked">
+          <input id="checked" type="checkbox">
+          <span>我已在对端核对完整指纹和连接方式</span>
+        </label>
+        <button id="approve" type="button" class="btn-primary">批准此设备</button>
+      </section>
+    </div>
+  </main>
+
+  <p class="notice-bar">电脑复制文件或另存截图只登记路径；双方在线时才读取，源文件删除、移走后不能投递。手机导入和无路径截图保留必要副本。入队不是送达，收件箱只显示已完整接收的文件。两端都需支持共享协议 v4。</p>
+</div>
+<script defer src="panel.js"></script>
+</body>
+</html>

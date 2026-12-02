@@ -3,7 +3,7 @@
 ## 环境
 
 - 运行：Windows x64（Windows 10 1703 或更新）。
-- 编译：Nim **2.2.6+**，PATH 中可用的 x64 MinGW-w64 GCC 和 windres，以及 [Leaf](https://github.com/SatoriTours/Leaf) 源码。
+- 编译：Go **1.25+**（共享静态库），Nim **2.2.6+**，PATH 中可用的 x64 MinGW-w64 GCC 和 windres，以及 [Leaf](https://github.com/SatoriTours/Leaf) 源码。
 - Leaf 固定为 `0.1.0` 提交 `df53b244383bc79abd3d8a035d4ac29636602444`，无需修改。本地开发把 Leaf 放在相邻目录 `../leaf`；流水线检出到仓库内 `leaf/`，对应命令用 `--path:leaf/src`。
 
 ## 架构
@@ -27,6 +27,7 @@
 
 ~~~powershell
 New-Item -ItemType Directory -Force build | Out-Null
+./scripts/build_sharing_windows.ps1
 windres -I src -i src/shiguang.rc -o build/shiguang-icon.o
 if ($LASTEXITCODE -ne 0) { throw "拾光图标资源构建失败" }
 nim c -d:release --cc:gcc --app:gui --passL:build/shiguang-icon.o --path:../leaf/src --nimcache:build/nimcache --out:build/shiguang.exe src/shiguang.nim
@@ -65,3 +66,7 @@ CI 用两个固定步骤准备编译链：
 - `scripts/prepare_windows_toolchain.ps1` 下载官方 `mingw64.7z` 与 `7zr.exe`，校验固定 SHA-256 后解压，确认 `gcc -dumpmachine` 以 `x86_64` 开头，再把其 `bin` 追加到 `GITHUB_PATH`。脚本依赖 `RUNNER_TEMP` 与 `GITHUB_PATH`，面向 CI；本地可自行安装等价的 x64 MinGW-w64 GCC。
 
 打包、构件上传与发布由流水线完成，步骤见 [构建与发布流水线](release.md)；测试命令与现场验收见 [测试与验收](testing.md)。
+
+Android APK 包含前台发送/接收 Activity 和系统分享入口。iOS 构建同时生成并内嵌分享扩展；主应用与扩展须配置匹配的 App Group，扩展不链接传输引擎。平台构建、签名环境边界和中继用法见[跨设备共享](sharing.md)。
+
+跨设备大文件使用协议 v4；参与传输的桌面和移动宿主须一同重建。Android 离线未签名构建仍用 `bash scripts/build_sharing_android.sh`；其 JNI 使用已打开的文件描述符，不解析来源应用提供的文件路径。大文件自测及磁盘前置条件见 [测试说明](testing.md#离线路径与局域网大件)。

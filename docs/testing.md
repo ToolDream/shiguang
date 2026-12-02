@@ -22,7 +22,8 @@ cc -std=c11 -Wall -Wextra -Werror tests/crop_test.c src/crop.c -o "$out/crop-tes
 
 需要 Nim 与相邻的 Leaf 源码。用 Leaf 的 Win32 能力表检查五种设置视图：默认键帽、全修饰键组合、未注册且托盘不可用、录入中、冲突反馈。同时检查登录启动的六种视图状态。另外核对更新首屏、自动下载关闭时发现版本、下载中、就绪、检查和下载失败、通道切换、控件回调、真实设置写入失败与 96/144 DPI 布局边界。这是视图合同检查，不是 Windows 运行结果。
 
-~~~sh
+~~~powershell
+./scripts/build_sharing_windows.ps1
 nim c -r --path:../leaf/src --nimcache:build/nimcache --out:build/settings_capabilities_test tests/settings_capabilities_test.nim
 ~~~
 
@@ -32,9 +33,10 @@ nim c -r --path:../leaf/src --nimcache:build/nimcache --out:build/settings_capab
 
 ~~~powershell
 New-Item -ItemType Directory -Force build | Out-Null
+./scripts/build_sharing_windows.ps1
 windres -I src -i src/shiguang.rc -o build/shiguang-icon.o
 if ($LASTEXITCODE -ne 0) { throw "拾光图标资源构建失败" }
-gcc -std=c11 -D_WIN32_WINNT=0x0a00 tests/regression_win.c src/crop.c src/editor.c src/editor_win.c build/shiguang-icon.o -o build/regression_win.exe -luser32 -lgdi32 -lmsimg32 -ldwmapi -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lwindowscodecs
+gcc -std=c11 -D_WIN32_WINNT=0x0a00 tests/regression_win.c src/crop.c src/editor.c src/editor_win.c build/shiguang-icon.o -o build/regression_win.exe build/sharing.a -lwinmm -lntdll -lws2_32 -luser32 -lgdi32 -lmsimg32 -ldwmapi -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lwindowscodecs
 if ($LASTEXITCODE -ne 0) { throw "回归程序构建失败" }
 foreach ($case in 'save', 'hotkey', 'preview', 'replace', 'edit', 'save-edit', 'settings-caption', 'startup', 'update-busy') {
     .\build\regression_win.exe $case
@@ -76,3 +78,33 @@ python3 scripts/generate_toolbar_glyphs.py --check
 ## 限制
 
 以上只在单屏远程桌面会话中验证：多屏、混合 DPI、错位布局与窄屏工具栏需在真实硬件上核对，中文输入法组字与五种形状、箭头的实际绘制仍未验证。这些结果不构成对全部硬件、显示配置或其他重定向实现的兼容性结论。
+
+跨设备协议、原生传输界面、旧网页兼容测试、Android 包校验与现场互通清单见[跨设备共享](sharing.md#验证边界)。
+
+共享改动的 Windows 构件关卡沿用现有工作流：校验最终待发布 ZIP 的更新格式、清单和逐文件散列，再从解压目录实启 EXE，通过其托盘菜单选择「传输…」，检查同进程设置窗口是否显示「我的设备」入口，并核实打开传输页没有启动 TCP 监听。现场升级仍需从受支持旧版本执行真实更新；未运行该快照的 Actions 时，这些关卡不是已通过证据。
+
+## Apple 自动构建关卡
+
+`build-apple` 在 `macos-15` 上用 Xcode 16.4 和 Go 1.27.4 调用 `scripts/build_sharing_apple.sh`，分别为 macOS 和 iPhone 设备 SDK 构建未签名的 Release 应用。脚本检查两个应用及内嵌 `ShiguangImport.appex` 的可执行文件和目标架构，并核对扩展类型、主应用和扩展 Info.plist 中展开的 App Group 一致。随后运行导出 PNG 像素测试和独立命名粘贴板测试，不触碰通用粘贴板。
+
+开发版和正式版发布都要求 Windows 与 Apple 关卡成功；非主分支推送只验证，不发布。Apple 作业不上传安装包，不启动模拟器。未签名构建不验证签名后的 App Group 授权、系统分享表单、全局快捷键或屏幕录制权限；这些仍需在对应设备上实测。
+
+## 离线路径与局域网大件
+
+在 `sharing/` 执行 `SG_TEST_LARGE=1 go test -timeout 120s -v ./engine -run 'TestLarge|TestPathDelivery|TestNoVisible|TestReplacedDuring|TestSteadyProgress'`。测试检查临时盘至少 2 GiB 空闲，分块生成两份不同的 257 MiB 以上文件，检查桌面离线发件箱只有元数据、重开后双向接收并流式比对导出内容；输出 Go 总分配字节。2/4 GiB 以上的长度只用待发记录和协议帧元数据检查，不传输巨型内容。
+
+两进程 C ABI 测试：按 [共享指南](sharing.md#验证边界) 构建 Linux 共享库后，在仓库根目录运行以下命令（需要网络命名空间、Go、JDK 和至少 3 GiB 临时盘）。两端同时在线前各自真正退出过；Android 文档复制器在 24 MiB JVM 堆中从导出路径保存并验证大件。不替代真机选择器、授权和系统保存现场验收。
+
+```sh
+classes=$(mktemp -d)
+javac -d "$classes" clients/android/java/org/shiguang/share/DocumentCopy.java tests/DocumentCopyTest.java
+SG_TEST_LARGE=1 SG_DOCUMENT_TEST_CLASSES="$classes" python3 tests/sharing_mobile_hosts.py /absolute/libsharing.so
+rm -r "$classes"
+```
+
+满 128 项、候选验重和旧桌面索引升级的定点回归：在 `sharing/` 运行 `go test -race -timeout 90s -run 'TestIndependentRepeated|TestCeiling|TestDesktopLegacyCapacity|TestFullInboxConcurrent|TestMetadataOnly|TestUpgradeMixed' ./engine`。覆盖匹配/不匹配、确实存在的收件内容、不同设备并发、反向投递与公网预算。
+
+`tests/SafExportTest.java` 使用 Robolectric API 28 的 Android 框架 FileSystemProvider，在临时目录执行真正的文件写入、重命名和删除，注入输出流写/刷新/关闭失败。设置 `SG_SAF_LARGE=1` 并预留至少 1 GiB 临时空间，可增加单项 257 MiB+ 导出和摘要比对。仅用于宿主验证，不代表真机系统选择器和 OEM 授权已实测。
+
+
+原生传输定点回归：用固定 Leaf 源码运行 `nim c -r --path:../leaf/src tests/transfer_view_test.nim`，检查密钥未进入普通输入框、终态汇总及逐目标停止/确认回调。Android 的 `tests/TransferModelTest.java` 可在 JVM 与 `TransferModel.java` 一起编译运行；`tests/InboxFormTest.java` 用 JUnit 4 / Robolectric API 28、35 运行真实表单和文件行（仅替代 JNI，对乱序回调有受控延迟）。这些测试不等同于系统选择器、真实托盘、设备交互或视觉验收。

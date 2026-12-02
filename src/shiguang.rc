@@ -3,3 +3,16 @@
 IDI_SHIGUANG ICON "shiguang.ico"
 
 102 RCDATA "lucide/NOTICE"
+
+#include <windows.h>
+#pragma code_page(65001)
+120 DIALOGEX 0, 0, 235, 68
+STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "拾光 · 共享密钥"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "64 位小写十六进制密钥（局域网可留空）", -1, 7, 6, 221, 11
+    EDITTEXT 121, 7, 20, 221, 14, ES_PASSWORD | ES_AUTOHSCROLL
+    DEFPUSHBUTTON "确定", IDOK, 118, 45, 52, 15
+    PUSHBUTTON "取消", IDCANCEL, 176, 45, 52, 15
+END

@@ -1,6 +1,8 @@
 #define UNICODE
 #include "desktop_win.h"
 #include "export_win.h"
+#include "clipboard_sequence.h"
+#include "../sharing/native/sharing.h"
 #include "editor_win.h"
 #include "ui_draw_win.h"
 #include "shiguang_icon.h"
@@ -8,6 +10,8 @@
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <oleidl.h>
+#include <wincrypt.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,8 +22,8 @@
 #define OWNER_CLASS L"Shiguang.Controller"
 #define CAPTURE_CLASS L"Shiguang.FrozenMonitor"
 enum { TRAY_MSG = WM_APP + 1, COMMAND_MSG, PREVIEW_WAKE, HOTKEY_A = 1, HOTKEY_B = 2, HOTKEY_CANCEL = 3 };
-enum { CMD_CAPTURE = 1, CMD_COPY, CMD_SAVE, CMD_SETTINGS, CMD_EXIT, CMD_UPDATE };
-enum { UPDATE_TIMER = 1 };
+enum { CMD_CAPTURE = 1, CMD_COPY, CMD_SAVE, CMD_SETTINGS, CMD_EXIT, CMD_UPDATE, CMD_SHARE };
+enum { UPDATE_TIMER = 1, SHARE_RETRY_TIMER };
 enum Phase { IDLE, PREPARING, SELECTING, EDITING, OUTPUT, DRAINING };
 enum { MAX_DISPLAYS = 64 };
 
@@ -46,6 +50,8 @@ static HANDLE single_instance;
 static HWND owner, settings;
 static BOOL com, tray_ready, menu_open, update_available;
 static UINT taskbar_created;
+static BOOL share_listener, sharing_shown;
+static ClipSequence clip;
 static uint32_t shortcut = HOTKEY_DEFAULT;
 static int active_hotkey;
 static BOOL recording_hotkey;
@@ -134,7 +140,7 @@ static BOOL add_tray(void) {
     data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
     data.uCallbackMessage = TRAY_MSG;
     data.hIcon = small_icon;
-    wcscpy(data.szTip, APP_TITLE);
+    wcscpy(data.szTip, sharing_shown ? L"拾光截图 · 跨设备共享中" : APP_TITLE);
     if (!Shell_NotifyIconW(NIM_ADD, &data)) return FALSE;
     data.uVersion = NOTIFYICON_VERSION_4;
     if (Shell_NotifyIconW(NIM_SETVERSION, &data)) return TRUE;
@@ -487,6 +493,7 @@ static BOOL flush_overlays(void) {
 static void copy_recent(void) {
     if (!publish_image(owner, &recent))
         notice(L"无法写入剪贴板。截图已保留，可从托盘重试复制或另存 PNG。");
+
 }
 
 static void invalidate_selection(Rect r) {
@@ -978,6 +985,7 @@ static void editor_output(BOOL save) {
     HRESULT result = save ? save_png_dialog(parent, &snapshot, editor_save_allowed) :
         publish_image(owner, &snapshot) ? S_OK : E_FAIL;
     if (result == S_OK) {
+        if (!save) share_final_png(&snapshot);
         free(recent.bgra);
         recent = snapshot;
         close_overlays();
@@ -1395,12 +1403,13 @@ enum SettingsFace {
     SETTINGS_STATUS_BOLD, SETTINGS_STATUS_READY,
     SETTINGS_MUTED, SETTINGS_MUTED_RIGHT, SETTINGS_PLUS, SETTINGS_TRAY, SETTINGS_INFO_NOTE,
     SETTINGS_FEEDBACK, SETTINGS_KEYCAP, SETTINGS_DIVIDER, SETTINGS_SIDEBAR, SETTINGS_CARD_BOX,
-    SETTINGS_BANNER_BOX, SETTINGS_WRAPPER
+    SETTINGS_BANNER_BOX, SETTINGS_WRAPPER, SETTINGS_FILE_TILE
 };
 enum SettingsBg { BG_SURFACE = 1, BG_SIDEBAR = 2, BG_CARD = 3, BG_BANNER = 4 };
 // Ordinals from Leaf UiRole (+1 stored in Leaf.Ui.Role window property).
 enum LeafUiRoleProp {
     LEAF_ROLE_CARD = 3,
+    LEAF_ROLE_BADGE = 17,
     LEAF_ROLE_SEPARATOR = 18,
     LEAF_ROLE_KBD = 25,
     LEAF_ROLE_SELECT_TRIGGER = 47
@@ -1536,6 +1545,54 @@ static BOOL settings_is_container_face(DWORD_PTR face) {
     return face >= SETTINGS_SIDEBAR && face <= SETTINGS_WRAPPER;
 }
 
+typedef struct { WCHAR label[80]; HBITMAP image; } ReceiptTile;
+
+static void free_tile(HWND w) {
+    ReceiptTile *tile = RemovePropW(w, L"Shiguang.ReceiptTile");
+    if (tile) {
+        if (tile->image) DeleteObject(tile->image);
+        free(tile);
+    }
+}
+
+static void paint_tile(HWND w, HDC dc, RECT rect, const SettingsPalette *colors) {
+    WCHAR label[80] = {0};
+    GetWindowTextW(w, label, ARRAYSIZE(label));
+    ReceiptTile *tile = GetPropW(w, L"Shiguang.ReceiptTile");
+    if (tile && wcscmp(tile->label, label)) { free_tile(w); tile = NULL; }
+    const WCHAR *prefix = L"收件图片:";
+    const WCHAR *suffix = wcsncmp(label, prefix, wcslen(prefix)) ? NULL : label + wcslen(prefix);
+    if (suffix && !tile && wcslen(suffix)==64 && wcsspn(suffix,L"0123456789abcdef")==64 && RectVisible(dc,&rect)) {
+        tile = calloc(1, sizeof *tile);
+        if (tile && SetPropW(w, L"Shiguang.ReceiptTile", tile)) {
+            char id[65] = {0}; for (int i=0;i<64;i++) id[i]=(char)suffix[i];
+            wcscpy(tile->label,label);
+            tile->image=inbox_thumbnail(id);
+        } else { free(tile); tile=NULL; }
+    }
+    SetDCBrushColor(dc, colors->hover);
+    FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+    if (tile && tile->image) {
+        BITMAP bitmap;
+        HDC mem = CreateCompatibleDC(dc);
+        if (mem && GetObjectW(tile->image,sizeof bitmap,&bitmap)) {
+            HGDIOBJ old=SelectObject(mem,tile->image);
+            int width=rect.right, height=MulDiv(width,bitmap.bmHeight,bitmap.bmWidth);
+            if (height>rect.bottom) { height=rect.bottom; width=MulDiv(height,bitmap.bmWidth,bitmap.bmHeight); }
+            SetStretchBltMode(dc, HALFTONE);
+            StretchBlt(dc,(rect.right-width)/2,(rect.bottom-height)/2,width,height,mem,0,0,
+                       bitmap.bmWidth,bitmap.bmHeight,SRCCOPY);
+            SelectObject(mem,old);
+            DeleteDC(mem);
+            return;
+        }
+        if (mem) DeleteDC(mem);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, colors->ink);
+    DrawTextW(dc,suffix ? L"图片" : label,-1,&rect,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+}
+
 static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
     RECT r;
     if (!GetClientRect(w, &r)) return;
@@ -1548,6 +1605,7 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
     if (!dpi) dpi = 96;
     ensure_settings_fonts(dpi);
 
+    if (id == SETTINGS_FILE_TILE) { paint_tile(w,dc,r,c); RestoreDC(dc,saved); return; }
     if (id == SETTINGS_SIDEBAR) {
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SetDCBrushColor(dc, c->sidebar);
@@ -1919,6 +1977,7 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
 static LRESULT CALLBACK settings_face_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp,
                                           UINT_PTR id, DWORD_PTR ref) {
     if (msg == WM_NCDESTROY) {
+        free_tile(w);
         if (ref == SETTINGS_TITLE) settings_title = NULL;
         if (ref == SETTINGS_BRAND) settings_brand = NULL;
         RemovePropW(w, settings_face_key);
@@ -1990,7 +2049,7 @@ typedef struct {
     HWND cards[8];
     int card_count;
     HWND banner_card;
-    BOOL update_tab_active;
+    int active_tab; // 0 = general, 1 = transfer, 2 = update
 } SettingsLayoutScan;
 
 static HWND nth_ancestor_in_settings(HWND w, int steps) {
@@ -2022,7 +2081,9 @@ static BOOL CALLBACK scan_settings_layout(HWND w, LPARAM lp) {
         RemovePropW(w, settings_bg_key);
         if (leaf_ui_role(w) == LEAF_ROLE_CARD) add_card_hwnd(scan, w);
         if (!wcscmp(label, L"软件更新") || !wcscmp(label, L"更新通道")) {
-            scan->update_tab_active = TRUE;
+            scan->active_tab = 2;
+        } else if (!wcscmp(label, L"传输") || !wcscmp(label, L"我的设备")) {
+            scan->active_tab = 1;
         }
         if (!wcscmp(label, L"区域截图快捷键")) {
             add_card_hwnd(scan, card_ancestor_in_settings(w, 2));
@@ -2074,18 +2135,31 @@ static BOOL CALLBACK style_settings_controls(HWND w, LPARAM lp) {
             !wcscmp(label, L"自动下载更新"))
             face = SETTINGS_SWITCH;
         else if (role == LEAF_ROLE_SELECT_TRIGGER ||
-                 !wcscmp(label, L"正式版") || !wcscmp(label, L"测试版"))
+                 !wcscmp(label, L"正式版") || !wcscmp(label, L"测试版") ||
+                 !wcscmp(label, L"同一局域网") || !wcscmp(label, L"公网直连") ||
+                 !wcscmp(label, L"自建中继"))
             face = SETTINGS_SELECT_TRIGGER;
         else if (!wcscmp(label, L"常规"))
-            face = scan->update_tab_active ? SETTINGS_NAV_IDLE : SETTINGS_NAV_ACTIVE;
+            face = scan->active_tab == 0 ? SETTINGS_NAV_ACTIVE : SETTINGS_NAV_IDLE;
+        else if (!wcscmp(label, L"传输"))
+            face = scan->active_tab == 1 ? SETTINGS_NAV_ACTIVE : SETTINGS_NAV_IDLE;
         else if (!wcsncmp(label, L"软件更新", 4))
-            face = scan->update_tab_active ? SETTINGS_NAV_ACTIVE : SETTINGS_NAV_IDLE;
+            face = scan->active_tab == 2 ? SETTINGS_NAV_ACTIVE : SETTINGS_NAV_IDLE;
         else if (!wcscmp(label, L"重启更新") || !wcscmp(label, L"下载更新") ||
-                 !wcscmp(label, L"重试下载") || !wcscmp(label, L"检查并安装更新"))
+                 !wcscmp(label, L"重试下载") || !wcscmp(label, L"检查并安装更新") ||
+                 !wcscmp(label, L"开启共享") || !wcscmp(label, L"批准此设备") ||
+                 !wcscmp(label, L"确认停止") || !wcscmp(label, L"确认撤销"))
             face = SETTINGS_ACCENT_BTN;
         else if (!wcscmp(label, L"更改") || !wcscmp(label, L"重新录入") ||
                  !wcscmp(label, L"取消录入") || !wcscmp(label, L"退出拾光") ||
-                 !wcscmp(label, L"取消自动安装"))
+                 !wcscmp(label, L"取消自动安装") || !wcscmp(label, L"我的设备 ›") ||
+                 !wcscmp(label, L"‹ 传输") || !wcscmp(label, L"关闭共享") ||
+                 !wcscmp(label, L"查看去向 ›") || !wcscmp(label, L"收起去向") ||
+                 !wcscmp(label, L"保存…") || !wcscmp(label, L"停止") ||
+                 !wcscmp(label, L"暂不停止") || !wcscmp(label, L"撤销") ||
+                 !wcscmp(label, L"暂不撤销") || !wcscmp(label, L"复制指纹") ||
+                 !wcscmp(label, L"填入") || !wcscmp(label, L"生成 256 位密钥") ||
+                 !wcscmp(label, L"派生中继准入值") || !wcscmp(label, L"复制准入值"))
             face = SETTINGS_SECONDARY_BTN;
         else if (!wcscmp(label, L"最小化")) face = SETTINGS_MIN;
         else if (!wcscmp(label, L"关闭")) face = SETTINGS_CLOSE;
@@ -2111,6 +2185,8 @@ static BOOL CALLBACK style_settings_controls(HWND w, LPARAM lp) {
                 face = SETTINGS_DIVIDER;
             else
                 face = SETTINGS_WRAPPER;
+        } else if (role == LEAF_ROLE_BADGE) {
+            face = SETTINGS_FILE_TILE;
         } else if (role == LEAF_ROLE_KBD) {
             face = SETTINGS_KEYCAP;
         } else if (!wcscmp(label, L"拾光截图 · 设置") || !wcscmp(label, L"拾光截图 / 设置")) {
@@ -2119,7 +2195,8 @@ static BOOL CALLBACK style_settings_controls(HWND w, LPARAM lp) {
         } else if (!wcscmp(label, L"拾光截图")) {
             face = SETTINGS_BRAND;
             settings_brand = w;
-        } else if (!wcscmp(label, L"常规") || !wcscmp(label, L"软件更新")) {
+        } else if (!wcscmp(label, L"常规") || !wcscmp(label, L"传输") ||
+                   !wcscmp(label, L"我的设备") || !wcscmp(label, L"软件更新")) {
             face = SETTINGS_PAGE_TITLE;
         } else if (label[0] == L'●') {
             face = SETTINGS_TRAY;
@@ -2325,6 +2402,164 @@ static void show_settings(void) {
     PostMessageW(settings, SG_TRAY_MESSAGE, (WPARAM)tray_ready, 0);
 }
 
+int sg_sharing_ensure(void) {
+    if (!owner) return 0;
+    if (!share_listener && !(share_listener = AddClipboardFormatListener(owner))) {
+        notice(L"无法监听文件复制，未开启共享。");
+        return 0;
+    }
+    return SGNative("") != 0;
+}
+
+char *sg_sharing_state(void) {
+    if (!sg_sharing_ensure()) return NULL;
+    return SGState();
+}
+
+char *sg_sharing_control(const char *request_json) {
+    if (!sg_sharing_ensure()) return NULL;
+    return SGControl(request_json);
+}
+
+void sg_sharing_free(void *ptr) {
+    SGFree(ptr);
+}
+
+int sg_sharing_export(const char *item_id) {
+    HRESULT hr = export_inbox_dialog(settings ? settings : owner, item_id);
+    if (hr == S_OK) return 0;
+    if (hr == S_FALSE) return 1;
+    if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) || hr == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS))
+        return 2;
+    return -1;
+}
+
+int sg_sharing_copy_text(const char *utf8) {
+    if (!utf8 || !*utf8) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    if (wlen <= 0) return 0;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (size_t)wlen * sizeof(wchar_t));
+    if (!mem) return 0;
+    wchar_t *dst = GlobalLock(mem);
+    if (!dst || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, dst, wlen)) {
+        if (dst) GlobalUnlock(mem);
+        GlobalFree(mem);
+        return 0;
+    }
+    GlobalUnlock(mem);
+    BOOL ok = FALSE;
+    if (OpenClipboard(settings ? settings : owner)) {
+        if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem)) {
+            mem = NULL;
+            ok = TRUE;
+        }
+        CloseClipboard();
+    }
+    if (mem) GlobalFree(mem);
+    return ok ? 1 : 0;
+}
+
+int sg_sharing_random_key(char out[65]) {
+    if (!out) return 0;
+    HCRYPTPROV prov = 0;
+    unsigned char raw[32];
+    if (!CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT | CRYPT_SILENT))
+        return 0;
+    BOOL ok = CryptGenRandom(prov, sizeof raw, raw);
+    CryptReleaseContext(prov, 0);
+    if (!ok) return 0;
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; ++i) {
+        out[i * 2] = hex[(raw[i] >> 4) & 0xf];
+        out[i * 2 + 1] = hex[raw[i] & 0xf];
+    }
+    out[64] = '\0';
+    return 1;
+}
+
+static INT_PTR CALLBACK edit_key(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INITDIALOG) {
+        SetWindowLongPtrW(dlg, DWLP_USER, lp);
+        SendDlgItemMessageW(dlg, 121, EM_SETLIMITTEXT, 65, 0);
+        SetDlgItemTextA(dlg, 121, (const char *)lp);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
+        WCHAR value[66];
+        int n = GetDlgItemTextW(dlg, 121, value, 66);
+        if (n && (n != 64 || wcsspn(value, L"0123456789abcdef") != 64)) {
+            SecureZeroMemory(value, sizeof value);
+            MessageBoxW(dlg, L"请填写完整的 64 位小写十六进制密钥。", L"共享密钥", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        char *out = (char *)GetWindowLongPtrW(dlg, DWLP_USER);
+        for (int i=0; i<=n; ++i) out[i]=(char)value[i];
+        SecureZeroMemory(value, sizeof value);
+        EndDialog(dlg, IDOK);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL) {
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+int sg_sharing_edit_key(char key[65]) {
+    return DialogBoxParamW(instance, MAKEINTRESOURCEW(120), settings, edit_key, (LPARAM)key) == IDOK;
+}
+
+static void open_sharing(HWND w) {
+    (void)w;
+    if (!sg_sharing_ensure()) {
+        notice(L"无法打开本机共享存储。");
+        return;
+    }
+    show_settings();
+    if (settings) PostMessageW(settings, SG_TRANSFER_MESSAGE, 0, 0);
+}
+
+static void copied_files(HWND w, BOOL retry) {
+    DWORD seq = GetClipboardSequenceNumber();
+    if (!SGActive()) {clip_baseline(&clip,seq);KillTimer(w,SHARE_RETRY_TIMER);return;}
+    if (retry) {
+        KillTimer(w,SHARE_RETRY_TIMER);
+        if (!clip_retry(&clip,seq)) {SGClipboardWarning();return;}
+    } else {
+        if (clip.pending && seq!=clip.seen) SGClipboardWarning();
+        if (!clip_event(&clip,seq)) return;
+        KillTimer(w,SHARE_RETRY_TIMER);
+    }
+    if (!OpenClipboard(w)) {
+        if (!clip_busy(&clip) || !SetTimer(w,SHARE_RETRY_TIMER,50,NULL)) SGClipboardWarning();
+        return;
+    }
+    if (GetClipboardSequenceNumber()!=seq || !IsClipboardFormatAvailable(CF_HDROP)) {CloseClipboard();return;}
+    char *paths[32]={0};
+    // Explorer uses the same drop list for Cut; only process Copy, never text.
+    HANDLE preferred = GetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"));
+    DWORD *effect = preferred && GlobalSize(preferred) >= sizeof(DWORD) ? GlobalLock(preferred) : NULL;
+    BOOL copying = !effect || (*effect & DROPEFFECT_COPY);
+    if (effect) GlobalUnlock(preferred);
+    HDROP files = copying ? (HDROP)GetClipboardData(CF_HDROP) : NULL;
+    UINT count = files ? DragQueryFileW(files, 0xffffffff, NULL, 0) : 0;
+    for (UINT i = 0; i < count && i < 32; ++i) {
+        wchar_t path[32768];
+        UINT n = DragQueryFileW(files, i, NULL, 0);
+        if (n < 3 || n >= ARRAYSIZE(path) || DragQueryFileW(files,i,path,ARRAYSIZE(path)) != n ||
+            path[1] != L':' || path[2] != L'\\') continue;
+        wchar_t drive[] = {path[0], L':', L'\\', 0};
+        UINT type = GetDriveTypeW(drive);
+        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
+        char *utf = malloc((size_t)n * 4 + 1);
+        if (utf && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, utf, (int)n*4+1,NULL,NULL))
+            paths[i]=utf;
+        else free(utf);
+    }
+    CloseClipboard();
+    for (UINT i=0;i<32;++i) if(paths[i]){SGFile(paths[i]);free(paths[i]);}
+}
+
 static void tray_menu(void) {
     if (phase != IDLE || menu_open) return;
     HMENU menu = CreatePopupMenu();
@@ -2334,6 +2569,7 @@ static void tray_menu(void) {
     AppendMenuW(menu, MF_STRING | has_image, CMD_COPY, L"复制上次截图");
     AppendMenuW(menu, MF_STRING | has_image, CMD_SAVE, L"另存上次截图为 PNG…");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, CMD_SHARE, SGActive() ? L"传输（共享中）…" : L"传输…");
     AppendMenuW(menu, MF_STRING, CMD_SETTINGS, L"设置…");
     if (update_available) AppendMenuW(menu, MF_STRING, CMD_UPDATE, L"重启更新");
     AppendMenuW(menu, MF_STRING, CMD_EXIT, L"退出");
@@ -2355,13 +2591,29 @@ static LRESULT CALLBACK owner_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (taskbar_created && msg == taskbar_created) {
         if (settings) {
             tray_ready = add_tray();
+            if (share_listener) {
+                if (!tray_ready) SGSuspend(); else SGResume();
+            }
             PostMessageW(settings, SG_TRAY_MESSAGE, (WPARAM)tray_ready, 0);
             if (!tray_ready && phase == IDLE) show_settings();
         }
         return 0;
     }
     switch (msg) {
+    case WM_CLIPBOARDUPDATE: copied_files(w,FALSE); return 0;
     case WM_TIMER:
+        if (wp==SHARE_RETRY_TIMER){copied_files(w,TRUE);return 0;}
+        if (wp==UPDATE_TIMER && share_listener && SGNeedsBaseline()){
+            clip_baseline(&clip,GetClipboardSequenceNumber());KillTimer(w,SHARE_RETRY_TIMER);SGActivateAfterBaseline();
+        }
+        if (wp == UPDATE_TIMER && share_listener && sharing_shown != !!SGActive()) {
+            sharing_shown = !sharing_shown;
+            NOTIFYICONDATAW data = tray_data();
+            data.uFlags = NIF_TIP | NIF_SHOWTIP;
+            wcscpy(data.szTip, sharing_shown ? L"拾光截图 · 跨设备共享中" : APP_TITLE);
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+            notice(sharing_shown ? L"跨设备共享已开启。可从托盘查看或关闭。" : L"跨设备共享已关闭。");
+        }
         if (wp == UPDATE_TIMER && settings) PostMessageW(settings, SG_UPDATE_MESSAGE, 0, 0);
         return 0;
     case WM_POWERBROADCAST:
@@ -2403,6 +2655,7 @@ static LRESULT CALLBACK owner_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         switch (wp) {
         case CMD_CAPTURE: start_capture(); break;
         case CMD_SETTINGS: show_settings(); break;
+        case CMD_SHARE: open_sharing(w); break;
         case CMD_COPY:
             if (recent.bgra) {
                 phase = OUTPUT;
@@ -2489,6 +2742,8 @@ int sg_update_ui_ready(void) { return owner && settings && tray_ready; }
 void sg_update_exit(void) { PostQuitMessage(0); }
 
 void sg_stop(void) {
+    if (share_listener) RemoveClipboardFormatListener(owner);
+    SGClose();
     sg_record_hotkey(0);
     cancel_capture();
     clear_settings_fonts();

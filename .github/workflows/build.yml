@@ -93,9 +93,30 @@ jobs:
           ./build/ui_palette_test.exe
           if ($LASTEXITCODE -ne 0) { throw 'ui_palette_test 失败' }
 
+      - name: 选择固定 Go 工具链
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: 测试并构建共享静态库（设置测试也链接应用宿主）
+        shell: pwsh
+        run: |
+          $env:GOTOOLCHAIN = 'local'
+          if ((go env GOVERSION).Trim() -cne 'go1.27.4') { throw '共享库 Go 工具链不匹配' }
+          gcc -std=c11 -Wall -Wextra -Werror tests/clipboard_sequence_test.c -o build/clipboard-sequence.exe
+          if ($LASTEXITCODE -ne 0) { throw '剪贴板序号测试构建失败' }
+          ./build/clipboard-sequence.exe
+          if ($LASTEXITCODE -ne 0) { throw '剪贴板序号/重试失败' }
+          go -C sharing test -count=1 -timeout 90s ./...
+          if ($LASTEXITCODE -ne 0) { throw '共享协议与授权回归失败' }
+          ./scripts/build_sharing_windows.ps1
+
       - name: 设置视图能力检查（含登录启动）
         shell: pwsh
         run: |
+          nim c -r --path:leaf/src --nimcache:build/transfer-view-cache --out:build/transfer-view.exe tests/transfer_view_test.nim
+          if ($LASTEXITCODE -ne 0) { throw 'Leaf 原生传输视图回归失败' }
           $output = & nim c -r --path:leaf/src --nimcache:build/nimcache --out:build/settings_capabilities_test.exe tests/settings_capabilities_test.nim 2>&1
           $code = $LASTEXITCODE
           $output | Write-Output
@@ -180,7 +201,7 @@ jobs:
       - name: 平台回归 9 项
         shell: pwsh
         run: |
-          gcc -std=c11 -D_WIN32_WINNT=0x0a00 tests/regression_win.c src/crop.c src/editor.c src/editor_win.c build/shiguang-icon.o -o build/regression_win.exe -luser32 -lgdi32 -lmsimg32 -ldwmapi -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lwindowscodecs
+          gcc -std=c11 -D_WIN32_WINNT=0x0a00 tests/regression_win.c src/crop.c src/editor.c src/editor_win.c build/shiguang-icon.o -o build/regression_win.exe build/sharing.a -lwinmm -lntdll -lws2_32 -luser32 -lgdi32 -lmsimg32 -ldwmapi -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lwindowscodecs
           if ($LASTEXITCODE -ne 0) { throw '回归程序构建失败' }
           foreach ($case in 'save', 'hotkey', 'preview', 'replace', 'edit', 'save-edit', 'settings-caption', 'startup', 'update-busy') {
             "== regression_win $case =="
@@ -278,6 +299,7 @@ jobs:
             run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
             leaf = 'df53b244383bc79abd3d8a035d4ac29636602444'
             nim = "$(nim --version | Select-Object -First 1)"
+            go = (go env GOVERSION).Trim()
             gcc = "$(gcc --version | Select-Object -First 1)"
             target = "$(gcc -dumpmachine)"
             built_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -383,6 +405,10 @@ jobs:
             }
           '@
           }
+          python scripts/update_release.py inspect (Join-Path 'dist' $env:ZIP_NAME)
+          if ($LASTEXITCODE -ne 0) { throw '共享构件不符合更新客户端的 ZIP 限额或文件合同' }
+          gcc -std=c11 tests/packaged_sharing_win.c -o build/check-sharing-package.exe -luser32
+          if ($LASTEXITCODE -ne 0) { throw '实际托盘入口探针构建失败' }
           $savedPath = $env:PATH
           $process = $null
           try {
@@ -401,7 +427,11 @@ jobs:
               throw "40 秒内未创建主窗口 Shiguang.Controller，构件未进入就绪状态（该进程顶层窗口类：$classes）"
             }
             if ($process.HasExited) { throw '就绪检查期间进程退出' }
-            "就绪：进程 $($process.Id) 已在解压目录创建主窗口，PATH 仅含 System32"
+            ./build/check-sharing-package.exe $process.Id
+            if ($LASTEXITCODE -ne 0) { throw "解压后实际托盘菜单/原生传输页未通过，阶段码 $LASTEXITCODE" }
+            $listeners = @(Get-NetTCPConnection -State Listen -OwningProcess $process.Id -ErrorAction SilentlyContinue)
+            if ($listeners.Count -ne 0) { throw '打开原生传输页不得创建本机面板或提前监听共享端口' }
+            "实际构件：托盘打开同进程传输页，默认无 TCP 监听，ZIP 与清单身份一致"
           }
           finally {
             $env:PATH = $savedPath
@@ -418,9 +448,40 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-apple:
+    name: Apple 未签名 Release 构建与单测
+    if: github.event.deleted != true && !(github.ref_type == 'tag' && startsWith(github.ref_name, 'dev-'))
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: 构建 macOS 与 iPhone 应用并检查包内容
+        run: |
+          xcodebuild -version
+          go version
+          bash scripts/build_sharing_apple.sh macosx CODE_SIGNING_ALLOWED=NO
+          bash scripts/build_sharing_apple.sh iphoneos CODE_SIGNING_ALLOWED=NO
+
+      - name: 检查导出像素与独立粘贴板
+        run: |
+          xcrun swiftc clients/apple/Mac/Render.swift tests/sharing_mac_render.swift -o "$RUNNER_TEMP/render-test"
+          "$RUNNER_TEMP/render-test"
+          xcrun swiftc clients/apple/Mac/FileClipboard.swift tests/sharing_mac_clipboard.swift -o "$RUNNER_TEMP/clipboard-test"
+          "$RUNNER_TEMP/clipboard-test"
+
   publish-dev:
     name: 更新唯一开发版预发布（dev-latest）
-    needs: build
+    needs: [build, build-apple]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.deleted != true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -458,7 +519,7 @@ jobs:
 
   publish-release:
     name: 发布正式版本
-    needs: build
+    needs: [build, build-apple]
     if: github.event_name == 'push' && github.event.deleted != true && github.ref_type == 'tag' && !startsWith(github.ref_name, 'dev-')
     runs-on: ubuntu-24.04
     timeout-minutes: 15

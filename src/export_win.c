@@ -1,8 +1,11 @@
 #define COBJMACROS
 #include "export_win.h"
+#include "../sharing/native/sharing.h"
 #include <shobjidl.h>
 #include <wincodec.h>
 #include <stdlib.h>
+#include <limits.h>
+#include <stdint.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -25,9 +28,9 @@ static HRESULT encode_png(const Image *image, IStream **encoded) {
     if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetSize(frame, (UINT)image->width, (UINT)image->height);
     if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetPixelFormat(frame, &format);
     if (SUCCEEDED(hr) && !IsEqualGUID(&format, &GUID_WICPixelFormat32bppBGRA)) hr = E_FAIL;
-    if (SUCCEEDED(hr))
-        hr = IWICBitmapFrameEncode_WritePixels(frame, (UINT)image->height, stride,
-                                               stride * (UINT)image->height, image->bgra);
+    for (UINT row = 0; SUCCEEDED(hr) && row < (UINT)image->height; row++) {
+        hr = IWICBitmapFrameEncode_WritePixels(frame, 1, stride, stride, (BYTE *)image->bgra + (size_t)row * stride);
+    }
     if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_Commit(frame);
     if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_Commit(encoder);
     if (frame) IWICBitmapFrameEncode_Release(frame);
@@ -38,13 +41,27 @@ static HRESULT encode_png(const Image *image, IStream **encoded) {
     return hr;
 }
 
-static HRESULT png_bytes(IStream *stream, HGLOBAL *buffer, DWORD *length) {
+static HRESULT png_bytes(IStream *stream, HGLOBAL *buffer, SIZE_T *length) {
     STATSTG stat;
     HRESULT hr = IStream_Stat(stream, &stat, STATFLAG_NONAME);
     if (FAILED(hr)) return hr;
-    if (stat.cbSize.HighPart || !stat.cbSize.LowPart) return E_FAIL;
-    *length = stat.cbSize.LowPart;
+    if (!stat.cbSize.QuadPart || stat.cbSize.QuadPart > SIZE_MAX) return E_FAIL;
+    *length = (SIZE_T)stat.cbSize.QuadPart;
     return GetHGlobalFromStream(stream, buffer);
+}
+
+// Called only after a completed copy/save. Never read the system image clipboard.
+void share_final_png(const Image *image) {
+    if (!SGActive()) return;
+    IStream *png = NULL;
+    if (FAILED(encode_png(image, &png))) return;
+    HGLOBAL buffer;
+    SIZE_T length;
+    if (SUCCEEDED(png_bytes(png, &buffer, &length))) {
+        const void *p = GlobalLock(buffer);
+        if (p) { SGPNG(p, length); GlobalUnlock(buffer); }
+    }
+    IStream_Release(png);
 }
 
 static HGLOBAL clipboard_png(const Image *image) {
@@ -52,7 +69,7 @@ static HGLOBAL clipboard_png(const Image *image) {
     if (FAILED(encode_png(image, &stream))) return NULL;
 
     HGLOBAL src, copy = NULL;
-    DWORD length;
+    SIZE_T length;
     if (SUCCEEDED(png_bytes(stream, &src, &length))) {
         copy = GlobalAlloc(GMEM_MOVEABLE, length);
         const void *from = GlobalLock(src);
@@ -120,7 +137,7 @@ BOOL publish_image(HWND owner, const Image *image) {
 
 static HRESULT write_png(const wchar_t *path, IStream *stream, SaveAllowed allowed) {
     HGLOBAL buffer;
-    DWORD length;
+    SIZE_T length;
     HRESULT hr = png_bytes(stream, &buffer, &length);
     if (FAILED(hr)) return hr;
     void *bytes = GlobalLock(buffer);
@@ -149,10 +166,13 @@ static HRESULT write_png(const wchar_t *path, IStream *stream, SaveAllowed allow
         hr = HRESULT_FROM_WIN32(GetLastError());
     } else {
         hr = S_OK;
-        DWORD written;
-        if (!WriteFile(file, bytes, length, &written, NULL)) hr = HRESULT_FROM_WIN32(GetLastError());
-        else if (written != length) hr = E_FAIL;
-        else if (!FlushFileBuffers(file)) hr = HRESULT_FROM_WIN32(GetLastError());
+        for (SIZE_T off = 0; off < length;) {
+            DWORD written, chunk = (DWORD)((length - off) > (1u << 20) ? (1u << 20) : length - off);
+            if (!WriteFile(file, (const BYTE *)bytes + off, chunk, &written, NULL)) { hr = HRESULT_FROM_WIN32(GetLastError()); break; }
+            if (written != chunk) { hr = E_FAIL; break; }
+            off += written;
+        }
+        if (SUCCEEDED(hr) && !FlushFileBuffers(file)) hr = HRESULT_FROM_WIN32(GetLastError());
         if (!CloseHandle(file) && hr == S_OK) hr = HRESULT_FROM_WIN32(GetLastError());
         // The session may have been invalidated after the picker or while staging.
         if (hr == S_OK && allowed && !allowed()) hr = S_FALSE;
@@ -196,6 +216,14 @@ static HRESULT finish_png_save(HRESULT picked, const wchar_t *path, const Image 
     HRESULT hr = encode_png(image, &png);
     if (hr == S_OK) hr = write_png(path, png, allowed);
     if (png) IStream_Release(png);
+    // Only the editor supplies a guard; saving tray history is deliberately local.
+    if (hr == S_OK && allowed && SGActive()) {
+        int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, NULL, 0, NULL, NULL);
+        char *utf = n > 0 ? malloc((size_t)n) : NULL;
+        if (utf && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, utf, n, NULL, NULL)) SGFile(utf);
+        else SGClipboardWarning();
+        free(utf);
+    }
     return hr;
 }
 
@@ -205,4 +233,165 @@ HRESULT save_png_dialog(HWND owner, const Image *image, SaveAllowed allowed) {
     HRESULT result = finish_png_save(picked, path, image, allowed);
     CoTaskMemFree(path);
     return result;
+}
+
+static HRESULT copy_file_no_replace(const wchar_t *src_path, const wchar_t *dest_path) {
+    HANDLE src = CreateFileW(src_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (src == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+
+    GUID id;
+    wchar_t suffix[40];
+    HRESULT hr = CoCreateGuid(&id);
+    if (FAILED(hr) || !StringFromGUID2(&id, suffix, ARRAYSIZE(suffix))) {
+        CloseHandle(src);
+        return E_FAIL;
+    }
+    const wchar_t *name = wcsrchr(dest_path, L'\\');
+    size_t folder = name ? (size_t)(name + 1 - dest_path) : 0;
+    wchar_t *tmp = malloc((folder + ARRAYSIZE(suffix) + 4) * sizeof *tmp);
+    BYTE *buf = malloc(1u << 20);
+    if (!tmp || !buf) {
+        free(tmp);
+        free(buf);
+        CloseHandle(src);
+        return E_OUTOFMEMORY;
+    }
+    wmemcpy(tmp, dest_path, folder);
+    wcscpy(tmp + folder, suffix);
+    wcscat(tmp, L".tmp");
+    HANDLE dst = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (dst == INVALID_HANDLE_VALUE) {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    } else {
+        hr = S_OK;
+        for (;;) {
+            DWORD got = 0;
+            if (!ReadFile(src, buf, 1u << 20, &got, NULL)) {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+                break;
+            }
+            if (got == 0) break;
+            DWORD off = 0;
+            while (off < got) {
+                DWORD put = 0;
+                if (!WriteFile(dst, buf + off, got - off, &put, NULL)) {
+                    hr = HRESULT_FROM_WIN32(GetLastError());
+                    break;
+                }
+                if (put == 0) { hr = E_FAIL; break; }
+                off += put;
+            }
+            if (FAILED(hr)) break;
+        }
+        if (SUCCEEDED(hr) && !FlushFileBuffers(dst)) hr = HRESULT_FROM_WIN32(GetLastError());
+        if (!CloseHandle(dst) && hr == S_OK) hr = HRESULT_FROM_WIN32(GetLastError());
+        if (hr == S_OK && !MoveFileExW(tmp, dest_path, MOVEFILE_WRITE_THROUGH))
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        if (hr != S_OK) DeleteFileW(tmp);
+    }
+    free(buf);
+    free(tmp);
+    CloseHandle(src);
+    return hr;
+}
+
+// Decode only an indexed receipt. The path queue is never a thumbnail source.
+HBITMAP inbox_thumbnail(const char *id) {
+    char *src = SGExport(id);
+    if (!src) return NULL;
+    wchar_t path[32768];
+    BOOL valid = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, path, ARRAYSIZE(path)) > 0;
+    SGFree(src);
+    if (!valid) return NULL;
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    IWICImagingFactory *factory = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICBitmapScaler *scale = NULL;
+    IWICFormatConverter *conv = NULL;
+    HBITMAP bitmap = NULL;
+    UINT w, h;
+    if (!GetFileInformationByHandle(file, &info) || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ||
+        info.nFileSizeHigh || !info.nFileSizeLow || info.nFileSizeLow > 16u*1024*1024) goto done;
+    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                &IID_IWICImagingFactory, (void **)&factory)) ||
+        FAILED(IWICImagingFactory_CreateDecoderFromFileHandle(factory, (ULONG_PTR)file,
+               &GUID_VendorMicrosoft, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(IWICBitmapDecoder_GetFrame(decoder, 0, &frame)) ||
+        FAILED(IWICBitmapFrameDecode_GetSize(frame, &w, &h)) ||
+        !w || !h || w > 16384 || h > 16384 || (uint64_t)w*h > 16000000) goto done;
+    UINT longest = w > h ? w : h;
+    if (longest > 96) {
+        w = (w*96 + longest-1)/longest;
+        h = (h*96 + longest-1)/longest;
+    }
+    if (FAILED(IWICImagingFactory_CreateBitmapScaler(factory, &scale)) ||
+        FAILED(IWICBitmapScaler_Initialize(scale, (IWICBitmapSource *)frame, w, h,
+                                           WICBitmapInterpolationModeLinear)) ||
+        FAILED(IWICImagingFactory_CreateFormatConverter(factory, &conv)) ||
+        FAILED(IWICFormatConverter_Initialize(conv, (IWICBitmapSource *)scale,
+               &GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom))) goto done;
+    BITMAPINFO bi = {0};
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -(LONG)h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void *pixels = NULL;
+    bitmap = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &pixels, NULL, 0);
+    if (bitmap && FAILED(IWICFormatConverter_CopyPixels(conv, NULL, 4*w, 4*w*h, pixels))) {
+        DeleteObject(bitmap);
+        bitmap = NULL;
+    }
+done:
+    if (conv) IWICFormatConverter_Release(conv);
+    if (scale) IWICBitmapScaler_Release(scale);
+    if (frame) IWICBitmapFrameDecode_Release(frame);
+    if (decoder) IWICBitmapDecoder_Release(decoder);
+    if (factory) IWICImagingFactory_Release(factory);
+    CloseHandle(file);
+    return bitmap;
+}
+
+HRESULT export_inbox_dialog(HWND owner, const char *item_id) {
+    if (!item_id || !*item_id) return E_INVALIDARG;
+    char *utf_src = SGExport(item_id);
+    if (!utf_src) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf_src, -1, NULL, 0);
+    wchar_t *wsrc = wlen > 0 ? malloc((size_t)wlen * sizeof(wchar_t)) : NULL;
+    if (!wsrc || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf_src, -1, wsrc, wlen)) {
+        free(wsrc);
+        SGFree(utf_src);
+        return E_FAIL;
+    }
+    SGFree(utf_src);
+
+    const wchar_t *base = wcsrchr(wsrc, L'\\');
+    if (!base) base = wcsrchr(wsrc, L'/');
+    const wchar_t *suggested = base ? base + 1 : wsrc;
+
+    IFileSaveDialog *dialog = NULL;
+    IShellItem *item = NULL;
+    wchar_t *dest = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IFileSaveDialog, (void **)&dialog);
+    if (hr == S_OK) hr = IFileSaveDialog_SetOptions(dialog,
+        FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOTESTFILECREATE);
+    if (hr == S_OK) hr = IFileSaveDialog_SetTitle(dialog, L"保存收到的文件（请选择未使用的文件名）");
+    if (hr == S_OK) hr = IFileSaveDialog_SetFileName(dialog, suggested);
+    if (hr == S_OK) hr = IFileSaveDialog_Show(dialog, owner);
+    if (hr == S_OK) hr = IFileSaveDialog_GetResult(dialog, &item);
+    if (hr == S_OK) hr = IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &dest);
+    if (item) IShellItem_Release(item);
+    if (dialog) IFileSaveDialog_Release(dialog);
+
+    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) hr = S_FALSE;
+    else if (hr == S_OK && dest) hr = copy_file_no_replace(wsrc, dest);
+    CoTaskMemFree(dest);
+    free(wsrc);
+    return hr;
 }

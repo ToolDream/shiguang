@@ -5,7 +5,7 @@ import leaf
 import leaf/ui as standard
 import leaf/ui_contract
 import std/[options, os, strutils]
-import settings_view, update_bridge
+import settings_view, transfer_model, update_bridge
 import leaf/[native_layout, native_theme, styles, ui_thread]
 import leaf/backends/win32/[api, backend, calls, host]
 
@@ -16,7 +16,7 @@ import leaf/backends/win32/[api, backend, calls, host]
 {.compile: "export_win.c".}
 # This Leaf revision's select provider uses offsetof without including stddef.h.
 {.passC: "-D_WIN32_WINNT=0x0a00 -include stddef.h".}
-{.passL: "-luser32 -lgdi32 -lmsimg32 -ldwmapi -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lwindowscodecs".}
+{.passL: "build/sharing.a -lwinmm -lntdll -lws2_32 -luser32 -lgdi32 -lmsimg32 -ldwmapi -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lwindowscodecs".}
 
 const desktopWinHeader = block:
   let p = currentSourcePath().replace('\\', '/')
@@ -42,6 +42,13 @@ proc sg_style_settings()
 proc sg_settings_dark(): cint
 proc sg_is_select_popup_dc(dc: HDC): cint
 proc sg_settings_popup_color(slot: cint): uint32
+proc sg_sharing_state(): cstring
+proc sg_sharing_control(command: cstring): cstring
+proc sg_sharing_free(p: pointer)
+proc sg_sharing_copy_text(value: cstring): cint
+proc sg_sharing_export(id: cstring): cint
+proc sg_sharing_random_key(key: ptr char): cint
+proc sg_sharing_edit_key(key: ptr char): cint
 proc sg_exit()
 proc sg_fatal(message: cstring)
 {.pop.}
@@ -54,10 +61,110 @@ const
   trayMessage = WM_APP + 21
   updateMessage = WM_APP + 22
   updateConfirmMessage = WM_APP + 23
+  transferMessage = WM_APP + 24
 var recordKey: proc(chord: uint32)
 var trayState: proc(ready: bool)
 var updateState: proc(snapshot: UpdateSnapshot, feedback: Option[UpdateFeedback])
 var postUpdateAction: proc(action: UpdateAction): bool
+
+var transferTick: proc(openPage: bool)
+
+proc consumeSharing(raw: cstring): string =
+  if raw != nil:
+    try: result = $raw
+    finally: sg_sharing_free(raw)
+
+proc readTransfer(): TransferState = parseTransferState(consumeSharing(sg_sharing_state()))
+
+proc handleTransfer(t: var TransferUi, a: TransferAction) =
+  var request: string
+  t.feedback = ""
+  case a.kind
+  of taPowerOn: request = simpleActionJson("on")
+  of taPowerOff:
+    request = simpleActionJson("off")
+    t.pairKey = ""
+    t.pairPermit = ""
+    t.pairVerified = false
+  of taOpenDevices: t.showDevices = true
+  of taCloseDevices:
+    t.showDevices = false
+    t.pairKey = ""
+    t.pairPermit = ""
+    t.pairVerified = false
+    t.pendingRevokePin = ""
+  of taToggleDestinations:
+    t.expandedFileId = if t.expandedFileId == a.arg1: "" else: a.arg1
+    t.pendingCancelKey = ""
+  of taAskCancelDelivery, taConfirmCancelDelivery:
+    let key = a.arg1 & "\0" & a.arg2
+    for r in t.state.outgoing:
+      if r.id == a.arg1 and r.pin == a.arg2 and r.fileId == t.expandedFileId and r.cancelable:
+        if a.kind == taAskCancelDelivery: t.pendingCancelKey = key
+        elif t.pendingCancelKey == key:
+          t.pendingCancelKey = ""
+          request = cancelDeliveryJson(r.id, r.pin)
+        break
+  of taDismissCancelDelivery: t.pendingCancelKey = ""
+  of taExportInbox:
+    case sg_sharing_export(a.arg1.cstring)
+    of 0: t.feedback = "文件已保存"
+    of 1: discard # user cancelled
+    of 2: t.feedback = "目标已存在，未覆盖"
+    else: t.feedback = "无法保存文件"
+  of taCopyPin, taCopyKey, taCopyPermit:
+    let val = case a.kind
+      of taCopyPin: t.state.pin
+      of taCopyKey: t.pairKey
+      else: t.pairPermit
+    t.feedback = if val.len > 0 and sg_sharing_copy_text(val.cstring) != 0: "已复制" else: "未能复制"
+  of taSelectFound:
+    t.pairPin = a.arg1
+    t.pairAddr = a.arg2
+    t.pairMode = "lan"
+    inc t.pairResetToken
+  of taModeOpen: t.pairModeOpen = a.flag
+  of taModeChange:
+    t.pairMode = a.arg1
+    t.pairModeOpen = false
+  of taEditAddr: t.pairAddr = a.arg1
+  of taEditPin: t.pairPin = a.arg1
+  of taEditKey, taGenerateKey:
+    var buf: array[65, char]
+    if a.kind == taEditKey:
+      for i, c in t.pairKey: buf[i] = c
+      if sg_sharing_edit_key(addr buf[0]) == 0: return
+    elif sg_sharing_random_key(addr buf[0]) == 0:
+      t.feedback = "无法生成随机密钥"
+      return
+    t.pairKey = $cast[cstring](addr buf[0])
+  of taToggleVerify:
+    t.pairVerified = a.flag and isHex64(t.pairPin.strip())
+    if a.flag and not t.pairVerified: t.feedback = "请先核对完整的 64 位指纹"
+  of taDerivePermit:
+    if t.pairMode == "relay": request = permitJson(t.pairKey)
+  of taApprovePeer:
+    if not t.pairVerified or not isHex64(t.pairPin.strip()):
+      t.feedback = "请先核对对方完整的 64 位指纹并勾选确认"
+    else: request = approveJson(t.pairPin.strip(), t.pairAddr.strip(), t.pairMode, t.pairKey)
+  of taAskRevokePeer: t.pendingRevokePin = a.arg1
+  of taDismissRevokePeer: t.pendingRevokePin = ""
+  of taConfirmRevokePeer:
+    if t.pendingRevokePin == a.arg1:
+      request = revokeJson(a.arg1)
+      t.pendingRevokePin = ""
+  if a.kind in {taModeChange,taSelectFound,taEditKey,taGenerateKey}: t.pairPermit = ""
+  if a.kind in {taModeChange,taSelectFound,taEditAddr,taEditPin,taEditKey,taGenerateKey}: t.pairVerified = false
+  if request.len > 0:
+    let reply = parseControlReply(consumeSharing(sg_sharing_control(request.cstring)))
+    if not reply.ok: t.feedback = reply.error
+    elif a.kind == taDerivePermit: t.pairPermit = reply.permit
+    elif a.kind == taApprovePeer:
+      t.feedback = "已批准设备，等待双方同步"
+      t.pairVerified = false
+      t.pairKey = ""
+      t.pairPermit = ""
+    t.state = readTransfer()
 
 type SettingsState = object
   chord: uint32
@@ -70,6 +177,7 @@ type SettingsState = object
   updateFeedback: UpdateFeedback
   channelOpen: bool
   activeTab: SettingsTab
+  transfer: TransferUi
   dark: bool
 let Settings* = defineComponent[tuple[], State[SettingsState]]("Settings",
   proc(ctx: MountContext, props: tuple[]): State[SettingsState] =
@@ -143,11 +251,30 @@ let Settings* = defineComponent[tuple[], State[SettingsState]]("Settings",
         recordKey = nil
       discard session.update(proc(old: SettingsState): SettingsState =
         result = old
+        result.transfer = TransferUi(pairMode: "lan")
+        if tab == stTransfer: result.transfer.state = readTransfer()
         result.activeTab = tab
         result.channelOpen = false
         if old.recording:
           result.recording = false
           result.status = "")
+    transferTick = proc(openPage: bool) =
+      if openPage and model.activeTab != stTransfer:
+        onSelectTab(stTransfer)
+      elif model.activeTab == stTransfer:
+        let next = readTransfer()
+        if next != model.transfer.state or openPage:
+          discard session.update(proc(old: SettingsState): SettingsState =
+            result = old
+            if openPage: result.transfer = TransferUi(pairMode: "lan")
+            result.transfer.state = next)
+    var transferView = model.transfer
+    transferView.onAction = proc(action: TransferAction) =
+      var next = model.transfer
+      handleTransfer(next, action)
+      discard session.update(proc(old: SettingsState): SettingsState =
+        result = old
+        result.transfer = next)
     let view = settingsView(model.chord, model.recording, model.status, model.trayReady,
       toggleRecording, proc(e: Event) = sg_exit(),
       proc(e: Event) = sg_settings_caption(0),
@@ -155,7 +282,7 @@ let Settings* = defineComponent[tuple[], State[SettingsState]]("Settings",
       startup = model.startup, startupError = model.startupError, onStartup = toggleStartup,
       update = UpdateUi(snapshot: model.updates, feedback: model.updateFeedback.message,
         channelOpen: model.channelOpen, onChannelOpen: onChannelOpen, onAction: onUpdateAction),
-      activeTab = model.activeTab, onSelectTab = onSelectTab)
+      transfer = transferView, activeTab = model.activeTab, onSelectTab = onSelectTab)
     host(standard.theme((if model.dark: UiColorMode.dark else: UiColorMode.light), view)))
 
 proc requestUpdateRestart*(): bool =
@@ -231,6 +358,7 @@ proc runSettingsHost(background, confirming: bool): int =
     recordKey = nil
     trayState = nil
     updateState = nil
+    transferTick = nil
     postUpdateAction = nil
     sg_record_hotkey(0)
   let activity = newUiScopeActivity()
@@ -305,11 +433,20 @@ proc runSettingsHost(background, confirming: bool): int =
         settingsError = error
         sg_update_exit()
       return 1
+    if message.hwnd == settingsWindow and message.message == transferMessage:
+      if transferTick != nil:
+        try: runtime.uiTask(proc() = transferTick(true))
+        except Exception as error:
+          settingsError = error
+          sg_exit()
+      return 1
     if message.hwnd == settingsWindow and message.message == updateMessage:
       if confirming and confirmationTurn < 2: return 1
       try:
         case message.wParam
         of 0:
+          if transferTick != nil and IsWindowVisible(settingsWindow) != 0:
+            runtime.uiTask(proc() = transferTick(false))
           tickUpdates()
           discard attemptAutomaticUpdate()
         of 1: handleUpdateAction(uaRestart, fromTray = true)

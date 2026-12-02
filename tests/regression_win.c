@@ -196,6 +196,16 @@ static int WINAPI test_glyph_dib(HDC dst, int x, int y, DWORD w, DWORD h, int sx
 #define AlphaBlend test_alpha_blend
 #define BitBlt test_blit
 #define StretchDIBits test_dib
+static int shared_snapshots;
+static void count_shared_snapshot(const Image *image) {
+    assert(image && image->bgra);
+    if (expected_copy) {
+        assert(image->width == expected_copy->width && image->height == expected_copy->height);
+        assert(!memcmp(image->bgra, expected_copy->bgra, image_bytes(image->width, image->height)));
+    }
+    ++shared_snapshots;
+}
+#define share_final_png count_shared_snapshot
 #define publish_image count_copy
 #define save_png_dialog test_save_dialog
 #define RegSetKeyValueW test_persist
@@ -1104,9 +1114,11 @@ static void edit_test(void) {
     expected_copy = &frozen_render;
     editor_action(ACT_COPY);
     assert(phase == EDITING && history.used == 1 && copies == 1 && recent.bgra == old);
+    assert(shared_snapshots == 0);
     copy_succeeds = TRUE;
     SendMessageW(toolbar.buttons[ACT_COPY], WM_KEYDOWN, VK_RETURN, 0);
     assert(phase == IDLE && recent.bgra && (uintptr_t)recent.bgra != old_address && copies == 2 && recent.width == 70);
+    assert(shared_snapshots == 1);
     expected_copy = NULL;
     free(before);
 
@@ -1122,6 +1134,10 @@ static void edit_test(void) {
     save_result = S_OK;
     editor_action(ACT_SAVE);
     assert(phase == IDLE && recent.bgra && recent.width == 70 && copies == 2);
+    assert(shared_snapshots == 1);
+    owner_proc(owner, COMMAND_MSG, CMD_COPY, 0);
+    owner_proc(owner, COMMAND_MSG, CMD_SAVE, 0);
+    assert(shared_snapshots == 1); // Reusing history is local, even when both exports succeed.
     undo_shortcut_test();
 }
 

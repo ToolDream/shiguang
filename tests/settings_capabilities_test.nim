@@ -356,6 +356,43 @@ block:
     discard checkCapabilities(mount(v), win32, strict)
     requireSettingsGeometry(v)
   doAssert outcomes[0] != outcomes[1] and outcomes[1] != outcomes[2]
+  # A blocked round states its structured reason on the page: the English
+  # diagnostic in `error` never decides or supplies this text.
+  var reasons: seq[string]
+  for (failure, needle) in [(ufInstalledInventory, "退出并完整解压官方便携包"),
+                            (ufNetwork, "网络"), (ufRemoteSignature, "签名"),
+                            (ufPersistence, "没有开始")]:
+    var blocked = engine.snapshot
+    blocked.phase = upCheckFailed
+    blocked.result = rrCheckFailed
+    blocked.failure = failure
+    blocked.error = "C:/private/internal-test-key"
+    let v = render(blocked)
+    doAssert find(v, "update-status").text == "暂时无法检查更新"
+    doAssert not find(v, "nav-update").text.contains("新版本")
+    doAssert "已是最新版本" notin captions(v).join(" ")
+    doAssert find(v, "update-candidate").text.contains(needle)
+    doAssert "C:/private/internal-test-key" notin captions(v).join(" ")
+    doAssert find(v, "update-check").text == "检查并安装更新"
+    reasons.add(find(v, "update-candidate").text)
+    discard checkCapabilities(mount(v), win32, strict)
+    requireSettingsGeometry(v)
+  for i in 1 ..< reasons.len:
+    doAssert reasons[i] != reasons[0] and reasons[i] != reasons[i - 1]
+  # A blocking reason stays visible beside an older verified stage, which can only
+  # be installed manually.
+  var blockedCached = engine.snapshot
+  blockedCached.phase = upReady
+  blockedCached.installReady = false
+  blockedCached.autoInstall = false
+  blockedCached.result = rrCheckFailed
+  blockedCached.failure = ufInstalledInventory
+  let blockedCachedView = render(blockedCached)
+  doAssert find(blockedCachedView, "update-candidate").text.contains(
+    "退出并完整解压官方便携包")
+  doAssert find(blockedCachedView, "update-action").text == "重启更新"
+  discard checkCapabilities(mount(blockedCachedView), win32, strict)
+  requireSettingsGeometry(blockedCachedView)
   var upToDate = engine.snapshot
   upToDate.phase = upIdle
   upToDate.result = rrUpToDate
@@ -410,8 +447,8 @@ block:
     doAssert find(failedView, "last-check").text ==
       "最近检查：" & fromUnix(stamp).local.format("yyyy-MM-dd HH:mm")
     doAssert find(failedView, "update-check").text == "检查并安装更新"
-    doAssert find(failedView, "update-candidate").text.contains("本次检查未能完成")
-    doAssert "没有安装任何更新" in find(failedView, "update-candidate").text
+    doAssert find(failedView, "update-candidate").text.contains("本次检查没有开始")
+    doAssert "已是最新版本" notin captions(failedView)
     doAssert "update.settings" notin captions(failedView).join(" ")
 
   block:

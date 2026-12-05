@@ -6,7 +6,7 @@
 
 - `updateSnapshot(): UpdateSnapshot`：当前状态。字段为
   `phase: UpdatePhase`、`installed: UpdateBuild`、`settings: UpdateSettings`、
-  `candidate: Option[UpdateBuild]`、`error: string`。
+  `candidate: Option[UpdateBuild]`、`error: string`、`failure: UpdateFailure`。
 - `observeUpdates(callback: proc (state: UpdateSnapshot))`：在 Win32 UI 线程订阅变更。
   用 `nil` 解除订阅。挂载首屏先取 `updateSnapshot()`；回调如果更新 Leaf 状态，由设置宿主进入自己的 `runtime.uiTask`。
 - `changeUpdateChannel(channel: UpdateChannel): bool`：`ucStable` 或 `ucTest`。
@@ -30,6 +30,9 @@
 `installReady` 表示它已经下载并验证完成、正在等待空闲自动重启；`result` 是本轮结果
 （`rrNone`/`rrChecking`/`rrUpToDate`/`rrCandidate`/`rrCheckFailed`/`rrDownloadFailed`/`rrInstallFailed`），
 与旧候选是否仍可手动安装无关。设置页按 `result` 显示本轮结果，不解析 `error` 字符串。
+`failure` 是本轮未能完成的**结构化**原因（`ufNone`、`ufInstalledInventory`、`ufNetwork`、
+`ufRemoteSignature`、`ufPersistence`、`ufInternal`）；设置页只按这个枚举映射本地化说明
+（`checkFailureText`），绝不根据 `error` 文本决定分支或文案。
 托盘只在 `upReady` 显示「重启更新」。
 `error` 为诊断信息，视图可用本地化且更简短的说明，不应直接把内部路径作为常规提示。
 
@@ -54,6 +57,10 @@
 - 发现候选后使用首装 ZIP 中的 `UPDATE-INVENTORY.txt` 和 `UPDATE-INVENTORY.sig` 核验当前编译身份
   （版本、通道、提交、序号、repo 和平台）。旧助手与待替换文件逐项归属此库存，
   不信任可编辑的 `BUILD-MANIFEST.json`，也不查询已安装版本的历史 Release。缺签名库存的历史版本须手动迁移。
+  当前目录缺少任一库存文件、库存不是本次运行的构建、或签名无法验证时，本轮检查以
+  `failure = ufInstalledInventory` 阻断：不会当成「已是最新版本」，不下载、不授权自动安装，
+  也不放宽任何校验；设置页提示退出并完整解压官方便携包（不要只替换 EXE）。
+  远端发布验签失败（`ufRemoteSignature`）与网络/响应失败（`ufNetwork`）分别报告，不混为一谈。
 - 助手等旧进程退出后，在第一次替换前持久化新旧签名库存、备份、目录绑定及独立恢复入口。
   普通启动、助手和新 EXE 使用同一独占文件句柄（白名单继承）；恢复时重新独占打开，
   不需要输入参数。Windows 锁住本地目录链，并用同一个文件句柄验摘要/改名；

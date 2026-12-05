@@ -1,8 +1,15 @@
-import std/[base64, json, monotimes, options, os, strutils, tempfiles, times]
+import std/[atomics, base64, json, monotimes, options, os, strutils, tempfiles, times]
 import update_install, update_package, update_policy, updater
 
 type
   UpdateFetch* = proc(url: string; limit, milliseconds: int): string {.nimcall, gcsafe.}
+  # One failure class per source of doubt, so the round's reason never depends on
+  # matching an English diagnostic: the source, the remote signature or the
+  # running install's own signed inventory.
+  UpdateCheckError = object of CatchableError
+  UpdateNetworkError = object of UpdateCheckError
+  UpdateSignatureError = object of UpdateCheckError
+  UpdateLocalInventoryError = object of UpdateCheckError
   Release = object
     manifest: VerifiedManifest
     body, signature: string
@@ -24,9 +31,11 @@ type
     prior: InventoryProofPair
     stage: Option[StagedUpdate]
     error: string
+    failure: UpdateFailure
   WorkerMailbox = object
     input: Channel[WorkerInput]
     output: Channel[WorkerResult]
+    done: Atomic[bool]           # worker stored release after its final send returned
   UpdateService* = ref object
     policy: Updater
     key, root, installedDir: string
@@ -50,10 +59,20 @@ const
 
 proc checkedGet(fetch: UpdateFetch; url: string; limit: int; deadline: MonoTime): string =
   let remaining = (deadline - getMonoTime()).inMilliseconds
-  if remaining <= 0: raise newException(IOError, "update network deadline")
-  result = fetch(url, limit, int(remaining))
+  if remaining <= 0: raise newException(UpdateNetworkError, "update network deadline")
+  try:
+    result = fetch(url, limit, int(remaining))
+  except UpdateCheckError: raise
+  except CatchableError as e:
+    raise newException(UpdateNetworkError, e.msg)
   if result.len > limit or getMonoTime() > deadline:
-    raise newException(IOError, "update response exceeded its time or size limit")
+    raise newException(UpdateNetworkError, "update response exceeded its time or size limit")
+
+proc parsed(body: string): JsonNode =
+  ## A malformed answer is a source failure, not a verdict about this install.
+  try: result = parseJson(body)
+  except JsonParsingError as e:
+    raise newException(UpdateNetworkError, e.msg)
 
 proc signedRelease(key: string; entry: JsonNode): Option[Release] =
   if entry.kind != JObject or entry{"draft"}.getBool(true): return
@@ -98,10 +117,10 @@ proc routed(entry: JsonNode; installed: UpdateBuild; channel: UpdateChannel): bo
   installed.channel != ucStable or stableUpdateAllowed(installed.version, tag)
 
 proc discover(input: WorkerInput; deadline: MonoTime): Option[Release] =
-  let listing = parseJson(checkedGet(input.fetch, Api & "?per_page=" & $ListingPage,
+  let listing = parsed(checkedGet(input.fetch, Api & "?per_page=" & $ListingPage,
     ListingLimit, deadline))
   if listing.kind != JArray or listing.len > ListingPage:
-    raise newException(IOError, "invalid GitHub release listing")
+    raise newException(UpdateNetworkError, "invalid GitHub release listing")
   # GitHub returns the complete listing whenever it is shorter than the requested page,
   # so extra queries there cannot add a candidate and must not be repeated.
   let maybeTruncated = listing.len >= ListingPage
@@ -122,24 +141,36 @@ proc discover(input: WorkerInput; deadline: MonoTime): Option[Release] =
   if maybeTruncated and not hasStable:
     let latest = checkedGet(input.fetch, Api & "/latest", ListingLimit, deadline)
     if latest != "":       # WinHTTP uses empty body for API 404 (no formal release).
-      absorb(parseJson(latest))
+      absorb(parsed(latest))
   if maybeTruncated and input.job.channel == ucTest and not hasTest:
     let item = checkedGet(input.fetch, Api & "/tags/" & DevTag, ListingLimit, deadline)
     if item != "":
-      absorb(parseJson(item))
+      absorb(parsed(item))
   let choice = selectUpdate(input.installed, input.job.channel, builds)
   if choice.isSome:
     for release in releases:
       if release.manifest.build == choice.get:
         if result.isSome and result.get.body != release.body:
-          raise newException(ValueError, "conflicting signed payloads for update build")
+          raise newException(UpdateSignatureError, "conflicting signed payloads for update build")
         result = some(release)
     return
   if refused.len != 0:
     # Signature, manifest or inventory proof failed for a release that routes to this
     # channel: that is an incomplete check, never "already up to date".
-    raise newException(ValueError,
+    raise newException(UpdateSignatureError,
       "a qualifying update release failed signature or manifest verification")
+
+proc installedProof(input: WorkerInput): InventoryProofPair =
+  ## The running install's signed inventory is local trust material. Its absence or
+  ## any verification failure is one structured reason, never a network verdict and
+  ## never a reason to skip the check.
+  try:
+    let body = readBounded(input.installedDir / InventoryName, MaxManifestBytes)
+    let proof = readBounded(input.installedDir / InventoryProof, 128)
+    discard installedInventory(input.key, body, proof, input.installed)
+    result = (body, proof)
+  except CatchableError as e:
+    raise newException(UpdateLocalInventoryError, e.msg)
 
 proc workerTurn(m: ptr WorkerMailbox) {.thread.} =
   let input = m.input.recv()
@@ -152,10 +183,7 @@ proc workerTurn(m: ptr WorkerMailbox) {.thread.} =
         raise newException(ValueError, "update trust is not configured")
       outcome.release = discover(input, deadline)
       if outcome.release.isSome:
-        let body = readBounded(input.installedDir / InventoryName, MaxManifestBytes)
-        let proof = readBounded(input.installedDir / InventoryProof, 128)
-        discard installedInventory(input.key, body, proof, input.installed)
-        outcome.prior = (body, proof)
+        outcome.prior = installedProof(input)
     of ujDownload:
       let release = input.release
       let manifest = release.manifest
@@ -170,9 +198,20 @@ proc workerTurn(m: ptr WorkerMailbox) {.thread.} =
       except CatchableError:
         removeDir(dir)
         raise
-  except CatchableError as e:
+  except UpdateLocalInventoryError as e:
+    outcome.failure = ufInstalledInventory
     outcome.error = e.msg
-  m.output.send(move outcome)
+  except UpdateSignatureError as e:
+    outcome.failure = ufRemoteSignature
+    outcome.error = e.msg
+  except UpdateNetworkError as e:
+    outcome.failure = ufNetwork
+    outcome.error = e.msg
+  except CatchableError as e:
+    outcome.failure = ufInternal
+    outcome.error = e.msg
+  m.output.send(move outcome)   # the only message this worker ever sends
+  m.done.store(true, moRelease)  # release: the queue now holds the final result
 
 proc newUpdateService*(root: string; installed: UpdateBuild; key: string;
                        fetch: UpdateFetch; installedDir = ""): UpdateService =
@@ -191,7 +230,7 @@ proc dropStage(s: UpdateService) =
 proc finish(s: UpdateService; r: WorkerResult) =
   let before = s.snapshot.candidate
   let build = if r.release.isSome: some(r.release.get.manifest.build) else: none(UpdateBuild)
-  if s.policy.complete(r.job, build, r.error):
+  if s.policy.complete(r.job, build, r.error, r.failure):
     case r.job.kind
     of ujCheck:
       if before != s.snapshot.candidate:
@@ -216,17 +255,21 @@ proc freeMailbox(s: UpdateService) =
   s.running = false
 
 proc collect(s: UpdateService) =
-  if not s.running: return
-  let r = s.mailbox.output.tryRecv()
-  if not r.dataAvailable: return
+  # Poll the worker's own completion flag instead of Channel.tryRecv: tryRecv reads
+  # queue state before taking the channel lock, which races with rawSend's first
+  # write. The flag is stored only after the final send returned, so a true load
+  # (acquire) guarantees exactly one message to collect on this thread.
+  if not s.running or not s.mailbox.done.load(moAcquire): return
   joinThread(s.worker)         # Only thread teardown after it sent the final result.
+  let outcome = s.mailbox.output.recv()   # exactly one message per worker
   s.freeMailbox()
-  s.finish(r.msg)
+  s.finish(outcome)
 
 proc launch(s: UpdateService; job: UpdateJob) =
   # Nim 2.2 close() frees a queue without zeroing its internal data pointer.
   # Never reopen the same channel, and allocate its storage on the shared heap.
   s.mailbox = cast[ptr WorkerMailbox](allocShared0(sizeof(WorkerMailbox)))
+  s.mailbox.done.store(false, moRelaxed)  # explicit, before the worker exists
   s.mailbox.input.open(1)
   s.mailbox.output.open(1)
   let input = WorkerInput(job: job, installed: s.snapshot.installed,

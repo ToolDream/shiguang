@@ -14,6 +14,15 @@ type
     rrCheckFailed,                   # the last round's check did not complete
     rrDownloadFailed,                # the last round could not download or verify
     rrInstallFailed                  # the verified round could not start the helper
+  UpdateFailure* = enum
+    ## Why the last round could not finish. The view maps this value to its own
+    ## localized guidance; it never parses the English diagnostic in `error`.
+    ufNone,                          # nothing to report
+    ufInstalledInventory,            # the running install's signed inventory is missing or unusable
+    ufNetwork,                       # the update source was unreachable or answered unusably
+    ufRemoteSignature,               # a qualifying release failed signature or manifest checks
+    ufPersistence,                   # the check throttle could not be saved
+    ufInternal                       # anything else, including missing trust configuration
   UpdateJobKind* = enum ujCheck, ujDownload
   InstallIntent* = object
     ## One explicit "check and install" round. Memory only: it never survives a
@@ -37,7 +46,8 @@ type
     installed*: UpdateBuild
     settings*: UpdateSettings
     candidate*: Option[UpdateBuild]
-    error*: string
+    error*: string                   # diagnostic only; never a view decision source
+    failure*: UpdateFailure          # structured reason for a blocked round
     result*: RoundResult             # how the last round ended, independent of the cache
     autoInstall*: bool               # this round may still install: cancellable
     installReady*: bool              # its verified download waits for an idle moment
@@ -87,6 +97,7 @@ proc setChannel*(u: var Updater; channel: UpdateChannel): bool =
     u.view.candidate = none(UpdateBuild)
     u.view.phase = upIdle
     u.view.error = ""
+    u.view.failure = ufNone
   true
 
 proc setAutoDownload*(u: var Updater; enabled: bool): bool =
@@ -107,6 +118,7 @@ proc requestDownload*(u: var Updater): Option[UpdateJob] =
   if u.flight.isSome or u.view.phase notin {upAvailable, upDownloadFailed}: return
   u.view.phase = upDownloading
   u.view.error = ""
+  u.view.failure = ufNone
   u.readyAt = none(int64)
   u.start(ujDownload)
 
@@ -129,6 +141,7 @@ proc requestCheck*(u: var Updater; now: int64): CheckRequest =
     u.readyAt = none(int64)
     u.view.phase = upChecking
     u.view.error = ""
+    u.view.failure = ufNone
     return
   var s = u.view.settings
   s.lastCheck = now                   # raises before any job or intent exists
@@ -141,6 +154,7 @@ proc requestCheck*(u: var Updater; now: int64): CheckRequest =
   u.readyAt = none(int64)
   u.view.phase = upChecking
   u.view.error = ""
+  u.view.failure = ufNone
 
 proc cancelAutoInstall*(u: var Updater): bool =
   ## Cancels the one-shot authorization. A transfer already running is not
@@ -176,7 +190,7 @@ proc pin(u: var Updater; channel: UpdateChannel; fresh: UpdateBuild) =
     u.intent = some(InstallIntent(channel: channel, build: some(fresh)))
 
 proc complete*(u: var Updater; job: UpdateJob;
-               found = none(UpdateBuild); error = ""): bool =
+               found = none(UpdateBuild); error = ""; failure = ufNone): bool =
   if u.flight != some(job): return false
   u.flight = none(UpdateJob)
   u.readyAt = none(int64)
@@ -189,6 +203,7 @@ proc complete*(u: var Updater; job: UpdateJob;
       u.intent = none(InstallIntent)          # an incomplete round never authorizes
       u.view.result = rrCheckFailed
       u.view.error = error
+      u.view.failure = failure
       if u.view.candidate.isNone: u.view.phase = upCheckFailed
       else: u.view.phase = resume             # the old verified stage stays manual
     elif found.isSome and accepts(u.view.installed, job.channel, found.get):
@@ -204,6 +219,7 @@ proc complete*(u: var Updater; job: UpdateJob;
       let adopted = cached.isNone or
         (fresh.order > cached.get.order and fresh.revision != cached.get.revision)
       u.view.error = ""
+      u.view.failure = ufNone
       if adopted:
         u.view.candidate = some(fresh)
         u.view.result = rrCandidate
@@ -220,15 +236,19 @@ proc complete*(u: var Updater; job: UpdateJob;
       else:
         u.intent = none(InstallIntent)
         u.view.result = rrUpToDate
+        u.view.error = ""
+        u.view.failure = ufNone
         u.view.phase = resume
     else:
       u.intent = none(InstallIntent)          # nothing newer this round
       u.view.result = rrUpToDate
       u.view.error = ""
+      u.view.failure = ufNone
       u.view.phase = if u.view.candidate.isSome: resume else: upIdle
   of ujDownload:
     u.view.phase = if error.len == 0: upReady else: upDownloadFailed
     u.view.error = error
+    u.view.failure = failure
     if error.len == 0:
       u.view.result = rrCandidate
     else:
@@ -243,6 +263,7 @@ proc checkPersistenceFailed*(u: var Updater; reason: string) =
   u.view.phase = upCheckFailed
   u.view.candidate = none(UpdateBuild)
   u.view.error = reason
+  u.view.failure = ufPersistence
 
 proc installDue*(u: var Updater; monotonicSeconds: int64): bool =
   ## Called once per timer turn. The first observation of an authorized, verified
@@ -278,3 +299,4 @@ proc restartFailed*(u: var Updater; error: string) =
     u.view.result = rrInstallFailed
     u.view.phase = upReady
     u.view.error = error
+    u.view.failure = ufNone

@@ -1,4 +1,4 @@
-import std/[base64, json, monotimes, options, os, strutils, tempfiles, times, unittest]
+import std/[atomics, base64, json, monotimes, options, os, strutils, tempfiles, times, unittest]
 import ../src/[updater, update_policy, update_package]
 import update_package_fixture
 # Included, not imported: the service-boundary fixtures below need the private
@@ -24,6 +24,19 @@ proc fetch(url: string; limit, ms: int): string {.gcsafe.} =
 
 proc neverFetch(url: string; limit, ms: int): string {.gcsafe.} =
   raise newException(IOError, "unexpected network call")
+
+proc offline(url: string; limit, ms: int): string {.gcsafe.} =
+  doAssert ms > 0
+  raise newException(IOError, "update source unreachable")
+
+var gate: Atomic[bool]
+
+proc gated(url: string; limit, ms: int): string {.gcsafe.} =
+  ## Blocks on the worker until the test releases it, so the timer turns run while
+  ## no result has been sent yet.
+  doAssert ms > 0
+  while not gate.load(moAcquire): sleep(1)
+  raise newException(IOError, "gated source unreachable")
 
 const
   ListingUrl = "https://api.github.com/repos/ToolDream/shiguang/releases?per_page=30"
@@ -169,6 +182,7 @@ suite "release discovery":
     service.tick(100000)
     service.waitPhase(upAvailable)
     check service.snapshot.error.len == 0
+    check service.snapshot.failure == ufNone       # the complete directory verified
     check service.snapshot.candidate.get.order == 42
 
   test "a complete short page without a candidate reports idle and asks nothing else":
@@ -237,6 +251,96 @@ suite "running release inventory":
       service.waitPhase(upCheckFailed)
       check service.snapshot.candidate.isNone
       check not service.download()
+
+suite "blocked check reasons":
+  test "a bare portable directory reports its missing or unverifiable inventory":
+    scenario = dsShortSigned
+    # A repacked directory that kept only the executables, or kept unusable
+    # proof, can never authorize a file replacement; each case must block with
+    # the local inventory reason instead of a network or signature verdict.
+    for (body, proof) in [("", ""), (RollingAInventory, ""), ("", RollingAInventoryProof),
+                          (RollingBInventory, RollingAInventoryProof)]:
+      let dir = createTempDir("sg-update-bare-", "")
+      defer: removeDir(dir)
+      writeFile(dir / AppName, "app")
+      writeFile(dir / HelperName, "helper")
+      if body.len != 0: writeFile(dir / InventoryName, body)
+      if proof.len != 0: writeFile(dir / InventoryProof, proof)
+      let service = newUpdateService(dir, current, RollingKey, scripted, dir)
+      defer: service.close()
+      check service.setAutoDownload(false)
+      check service.checkNow(100000)
+      service.waitPhase(upCheckFailed)
+      check service.snapshot.failure == ufInstalledInventory
+      check service.snapshot.result == rrCheckFailed
+      check service.snapshot.candidate.isNone
+      check service.snapshot.error.len != 0      # diagnostic stays available
+      check not service.download()
+      check service.beginRestart(true).isNone
+
+  test "an unreachable source and a refused signature are different reasons":
+    scenario = dsShortSigned
+    let offlineDir = createTempDir("sg-update-offline-", "")
+    defer: removeDir(offlineDir)
+    writeFile(offlineDir / InventoryName, RollingAInventory)
+    writeFile(offlineDir / InventoryProof, RollingAInventoryProof)
+    let offlineService = newUpdateService(offlineDir, current, RollingKey, offline)
+    defer: offlineService.close()
+    offlineService.tick(100000)
+    offlineService.waitPhase(upCheckFailed)
+    check offlineService.snapshot.failure == ufNetwork
+    check offlineService.snapshot.result == rrCheckFailed
+    check offlineService.snapshot.candidate.isNone
+
+    scenario = dsShortForged
+    let forgedDir = createTempDir("sg-update-forged-", "")
+    defer: removeDir(forgedDir)
+    writeFile(forgedDir / InventoryName, RollingAInventory)
+    writeFile(forgedDir / InventoryProof, RollingAInventoryProof)
+    let forgedService = newUpdateService(forgedDir, current, RollingKey, scripted, forgedDir)
+    defer: forgedService.close()
+    forgedService.tick(100000)
+    forgedService.waitPhase(upCheckFailed)
+    check forgedService.snapshot.failure == ufRemoteSignature
+    check forgedService.snapshot.result == rrCheckFailed
+    check forgedService.snapshot.candidate.isNone
+    check forgedService.snapshot.failure != offlineService.snapshot.failure
+
+suite "worker completion handshake":
+  test "an unfinished worker never blocks and its result is collected once":
+    gate.store(false)
+    let dir = createTempDir("sg-update-gate-", "")
+    defer: removeDir(dir)
+    let service = newUpdateService(dir, current, RollingKey, gated)
+    defer:
+      gate.store(true, moRelease)        # never leave the worker waiting
+      service.close()
+    check service.setAutoDownload(false)
+    check service.checkNow(100000)
+    # The worker is still inside its fetch: every timer turn must return without
+    # collecting anything, and without touching the queue from this thread.
+    for _ in 0 ..< 5:
+      service.tick(100000)
+      check service.running
+      check service.snapshot.phase == upChecking
+      check service.mailbox != nil
+      check not service.mailbox.done.load(moAcquire)
+      sleep(2)
+    gate.store(true, moRelease)
+    let until = getMonoTime() + initDuration(seconds = 5)
+    while service.running and getMonoTime() < until:
+      service.tick(100000)
+      sleep(1)
+    check not service.running
+    check service.mailbox == nil
+    check service.snapshot.phase == upCheckFailed
+    check service.snapshot.failure == ufNetwork     # the gated source raised
+    # Exactly one result was applied: a later turn never replays the same one.
+    let settled = service.snapshot
+    service.tick(100000)
+    check service.snapshot.phase == settled.phase
+    check service.snapshot.result == settled.result
+    check service.snapshot.failure == settled.failure
 
 proc waitUntil(s: UpdateService; now: int64; condition: proc(): bool) =
   let until = getMonoTime() + initDuration(seconds = 3)

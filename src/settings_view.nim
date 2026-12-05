@@ -138,6 +138,18 @@ func buildLabel(build: UpdateBuild): string =
   if build.version.len == 0: "未知"
   else: build.version & " " & channelLabel(build.channel)
 
+func checkFailureText*(failure: UpdateFailure): string =
+  ## Localized guidance for a blocked check round. It reads only the structured
+  ## reason: `UpdateSnapshot.error` stays a diagnostic and is never parsed here.
+  case failure
+  of ufNone: ""
+  of ufInstalledInventory:
+    "当前安装缺少或无法验证更新签名，请退出并完整解压官方便携包。"
+  of ufNetwork: "无法连接更新服务器或响应异常，请检查网络后重试。"
+  of ufRemoteSignature: "符合条件的更新包未通过签名验证，本次没有安装任何更新。"
+  of ufPersistence: "无法保存更新检查状态，本次检查没有开始。"
+  of ufInternal: "更新检查未能完成，请稍后重试。"
+
 proc lastCheckLabel(stamp: int64): string =
   # Persisted input need not be a date the local calendar can represent.
   if stamp <= 0: "尚未检查"
@@ -230,7 +242,7 @@ proc updatePage(update: UpdateUi): seq[Node] =
     of upChecking:
       ("正在检查更新",
        (if snapshot.autoInstall: "会接着下载并验证；取消只停止自动重启。" else: ""))
-    of upCheckFailed: ("暂时无法检查更新", "")
+    of upCheckFailed: ("暂时无法检查更新", checkFailureText(snapshot.failure))
     of upAvailable:
       ("发现新版本",
        (if snapshot.autoInstall: "会自动下载并验证；取消只停止自动重启。" else: ""))
@@ -244,7 +256,9 @@ proc updatePage(update: UpdateUi): seq[Node] =
   # The round's own outcome stays visible next to a cached ready stage and is never
   # hidden by the old candidate; it comes first so a long identity cannot truncate it.
   let resultText = case snapshot.result
-    of rrCheckFailed: "ⓘ  本次检查未能完成，没有安装任何更新。"
+    of rrCheckFailed:
+      let reason = checkFailureText(snapshot.failure)
+      "ⓘ  " & (if reason.len != 0: reason else: "本次检查未能完成，没有安装任何更新。")
     of rrInstallFailed: "ⓘ  更新未能启动，已验证的安装包仍在，可稍后手动「重启更新」。"
     of rrUpToDate: (if snapshot.phase == upIdle: "" else: "本次检查没有可安装的新版本。")
     else: ""

@@ -4,6 +4,10 @@ import std/[options, strutils, times]
 import updater, update_policy, transfer_model
 import leaf/ui as standard
 
+const settingsTheme* = pinePaperTheme(ThemeMode.system)
+  ## Shiguang's only appearance: Leaf's official Pine Paper preset. The window root
+  ## switches the light/dark member from the live Windows setting on every turn.
+
 proc mainKey(vk: uint32): string =
   case vk
   of 0x30..0x39, 0x41..0x5a: $char(vk)

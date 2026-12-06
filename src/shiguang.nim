@@ -14,8 +14,8 @@ import leaf/backends/win32/[api, backend, calls, host]
 {.compile: "editor_win.c".}
 {.compile: "desktop_win.c".}
 {.compile: "export_win.c".}
-# This Leaf revision's select provider uses offsetof without including stddef.h.
-{.passC: "-D_WIN32_WINNT=0x0a00 -include stddef.h".}
+# Set the Windows 10 target explicitly so older MinGW headers declare Leaf's SRW lock APIs.
+{.passC: "-D_WIN32_WINNT=0x0a00".}
 {.passL: "build/sharing.a -lwinmm -lntdll -lws2_32 -luser32 -lgdi32 -lmsimg32 -ldwmapi -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lwindowscodecs".}
 
 const desktopWinHeader = block:
@@ -40,6 +40,7 @@ proc sg_record_hotkey(recording: cint): cint {.discardable.}
 proc sg_settings_caption(action: cint)
 proc sg_style_settings()
 proc sg_settings_dark(): cint
+proc sg_high_contrast(): cint
 proc sg_is_select_popup_dc(dc: HDC): cint
 proc sg_settings_popup_color(slot: cint): uint32
 proc sg_sharing_state(): cstring
@@ -322,29 +323,29 @@ proc currentSelectPopupColors(): SelectPopupColors {.raises: [].} =
     muted: sg_settings_popup_color(5))
 
 proc installSelectPopupCalls*(calls: var Win32Calls) =
-  ## Leaf's select_host paints its owned LeafSelectPopup-* window using fixed shadcn
-  ## palette colors via calls.setDCBrushColor/setTextColor/setDCPenColor without a
-  ## high-contrast gate. Remap only that popup's DC calls to live settings_colors
-  ## (Windows system colors in High Contrast, Shiguang palette in Light/Dark) while
-  ## keeping Leaf's input, focus, selection, and UIA handling untouched.
-  let leafLight = palette(shadcnLight)
-  let leafDark = palette(shadcnDark)
+  ## Leaf's select_host paints its owned LeafSelectPopup-* window from the window
+  ## theme palette, which is already the official Pine Paper colors in light/dark.
+  ## Only Windows High Contrast still needs replacing: that paint path has no
+  ## high-contrast gate, so its DC colors become live settings_colors (system
+  ## colors). Leaf's input, focus, selection, and UIA handling stay untouched.
+  let leafLight = palette(leafLight)
+  let leafDark = palette(leafDark)
   let baseBrush = calls.setDCBrushColor
   let baseText = calls.setTextColor
   let basePen = calls.setDCPenColor
   var state = SelectPopupRemap()
   calls.setDCBrushColor = proc(dc: HDC, color: DWORD): DWORD =
-    if sg_is_select_popup_dc(dc) != 0:
+    if sg_high_contrast() != 0 and sg_is_select_popup_dc(dc) != 0:
       let mapped = remapSelectBrush(state, uint32(color), leafLight, leafDark, currentSelectPopupColors())
       return baseBrush(dc, DWORD(mapped))
     baseBrush(dc, color)
   calls.setTextColor = proc(dc: HDC, color: DWORD): DWORD =
-    if sg_is_select_popup_dc(dc) != 0:
+    if sg_high_contrast() != 0 and sg_is_select_popup_dc(dc) != 0:
       let mapped = remapSelectInk(state, uint32(color), leafLight, leafDark, currentSelectPopupColors())
       return baseText(dc, DWORD(mapped))
     baseText(dc, color)
   calls.setDCPenColor = proc(dc: HDC, color: DWORD): DWORD =
-    if sg_is_select_popup_dc(dc) != 0:
+    if sg_high_contrast() != 0 and sg_is_select_popup_dc(dc) != 0:
       let mapped = remapSelectInk(state, uint32(color), leafLight, leafDark, currentSelectPopupColors())
       return basePen(dc, DWORD(mapped))
     basePen(dc, color)
@@ -359,7 +360,8 @@ proc bindSettingsSafeTick*(window: Win32Host, native: Win32Backend, runtime: Run
 
 proc runSettingsHost(background, confirming: bool): int =
   let application = app(Settings, title = settingsTitle, width = settingsWidth, height = settingsHeight)
-    .withNativeTheme(shadcnLight) # The root theme provider selects the current Windows mode.
+    # Leaf's official Pine Paper preset; the window root follows the Windows light/dark mode.
+    .withTheme(settingsTheme, systemDark = sg_settings_dark() != 0)
   defer:
     recordKey = nil
     trayState = nil

@@ -17,7 +17,7 @@
 
 在 `windows-2022` 上依次执行：
 
-1. 检出本仓库，并把 Leaf 检出到 `leaf/`，核对提交确为 `df53b244383bc79abd3d8a035d4ac29636602444`。
+1. 检出本仓库，并把 Leaf 检出到 `leaf/`，核对提交确为 `7e42bff0d1e7c91f936a3212946c06bcff1f1ff2`。
 2. `scripts/prepare_windows_toolchain.ps1` 准备并校验 MinGW-w64，`setup-nim-action` 安装 Nim 2.2.6，记录提交、完整 ref 与 ref 对象。
 3. 跑 C 逻辑测试 9 项、设置视图能力检查 10 项，再以 `--path:leaf/src` 构建 `build/shiguang.exe`。
 4. 跑平台回归 9 项，用 `objdump` 递归解析导入表：只接受 System32 与 api-set 中的系统 DLL，其余依赖从工具链取出随包并继续递归。

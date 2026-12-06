@@ -18,22 +18,64 @@ static double contrast(UiFace face) {
     return (fmax(a, b) + 0.05) / (fmin(a, b) + 0.05);
 }
 
-static void test_toolbar_palette_scope(void) {
-    // Protect screenshot toolbar/overlay shared palette from settings-only restyling.
+// UiPalette stores COLORREF byte order: red in the low byte, blue in the high byte.
+static unsigned channel_red(uint32_t color) { return color & 255u; }
+static unsigned channel_green(uint32_t color) { return (color >> 8) & 255u; }
+static unsigned channel_blue(uint32_t color) { return (color >> 16) & 255u; }
+
+static void test_official_theme_source(void) {
+    // Leaf's official Pine Paper preset is the only theme source: warm paper window
+    // surfaces, popover panels, and a pine accent. A private blue-gray palette, or a
+    // second brand color in the settings chrome, fails these relations.
     UiPalette light = ui_normal_palette(false);
     UiPalette dark = ui_normal_palette(true);
-    assert(light.surface == (255u | (255u << 8) | (255u << 16)));
-    assert(light.card_edge == (229u | (234u << 8) | (241u << 16)));
-    assert(light.edge == (203u | (213u << 8) | (225u << 16)));
-    assert(light.ink == (15u | (23u << 8) | (42u << 16)));
-    assert(light.accent == (37u | (110u << 8) | (190u << 16)));
-    assert(dark.surface == (28u | (33u << 8) | (43u << 16)));
-    assert(dark.sidebar == (21u | (25u << 8) | (33u << 16)));
-    assert(dark.card == (36u | (43u << 8) | (56u << 16)));
-    assert(dark.card_edge == (51u | (61u << 8) | (79u << 16)));
-    assert(dark.edge == (62u | (74u << 8) | (96u << 16)));
-    assert(dark.ink == (241u | (245u << 8) | (249u << 16)));
-    assert(dark.accent == light.accent);
+    SettingsPalette settings_light = ui_settings_palette(false);
+    SettingsPalette settings_dark = ui_settings_palette(true);
+    // The window background is warm paper, never plain white or blue-gray.
+    assert(channel_red(settings_light.surface) >= channel_green(settings_light.surface));
+    assert(channel_green(settings_light.surface) >= channel_blue(settings_light.surface));
+    assert(channel_blue(settings_light.surface) < channel_red(settings_light.surface));
+    assert(channel_blue(settings_dark.surface) <= channel_green(settings_dark.surface));
+    // The floating toolbar sits on the official popover layer above that background.
+    assert(light.surface != settings_light.surface);
+    assert(dark.surface != settings_dark.surface);
+    // Pine accent in both modes, not the former steel blue.
+    assert(channel_green(light.accent) > channel_red(light.accent));
+    assert(channel_green(light.accent) > channel_blue(light.accent));
+    assert(channel_green(dark.accent) > channel_red(dark.accent));
+    assert(channel_green(dark.accent) > channel_blue(dark.accent));
+    assert(light.surface != dark.surface && light.ink != dark.ink);
+    assert(light.sidebar != light.surface && dark.sidebar != dark.surface);
+    assert(light.card_edge != light.edge);
+    // The size HUD is a dark plate with light text in both modes; dark adds a hairline.
+    assert(light.hint_ink != light.hint);
+    assert(dark.hint_ink == dark.ink && dark.hint != dark.hint_ink);
+    assert(channel_red(dark.hint) < 128u && channel_red(dark.hint_ink) > 128u);
+    // The toolbar overlay and the settings chrome read one theme source.
+    assert(settings_light.accent == light.accent && settings_dark.accent == dark.accent);
+    assert(settings_light.ink == light.ink && settings_dark.ink == dark.ink);
+    assert(settings_light.surface != settings_dark.surface);
+    assert(settings_light.sidebar != settings_light.surface);
+    assert(settings_dark.sidebar != settings_dark.surface);
+}
+
+static double ink_contrast(uint32_t fill, uint32_t ink) {
+    return contrast((UiFace){fill, ink});
+}
+
+static void test_toolbar_finish_icons(bool dark) {
+    // The red cancel cross and green confirm check are plain icons on the toolbar surface.
+    UiPalette p = ui_normal_palette(dark);
+    printf("%s toolbar cancel %.2f:1, confirm %.2f:1\n", dark ? "dark" : "light",
+           ink_contrast(p.surface, p.danger), ink_contrast(p.surface, p.confirm));
+    fflush(stdout);
+    assert(ink_contrast(p.surface, p.danger) >= 4.5 && ink_contrast(p.surface, p.confirm) >= 4.5);
+    // Hover and pressed faces keep at least the 3:1 non-text contrast.
+    assert(ink_contrast(p.hover, p.danger) >= 3.0 && ink_contrast(p.pressed, p.danger) >= 3.0);
+    assert(ink_contrast(p.hover, p.confirm) >= 3.0 && ink_contrast(p.pressed, p.confirm) >= 3.0);
+    // Red and green must remain distinct hues: the cross is red-dominant, the check green-dominant.
+    assert(channel_red(p.danger) > channel_green(p.danger) && channel_red(p.danger) > channel_blue(p.danger));
+    assert(channel_green(p.confirm) > channel_red(p.confirm) && channel_green(p.confirm) > channel_blue(p.confirm));
 }
 
 static void test_primary_face(bool dark) {
@@ -81,7 +123,8 @@ static void test_invalidation(void) {
     CHANGE(ink); CHANGE(muted); CHANGE(edge); CHANGE(hover);
     CHANGE(active); CHANGE(active_ink); CHANGE(pressed);
     CHANGE(accent); CHANGE(accent_pressed); CHANGE(accent_ink); CHANGE(focus);
-    CHANGE(hint); CHANGE(hint_ink); CHANGE(warning); CHANGE(success); CHANGE(high_contrast);
+    CHANGE(hint); CHANGE(hint_ink); CHANGE(warning); CHANGE(success);
+    CHANGE(danger); CHANGE(confirm); CHANGE(high_contrast);
 #undef CHANGE
 
     SettingsPalette sp = ui_settings_palette(false), snext = sp;
@@ -97,11 +140,13 @@ static void test_invalidation(void) {
 }
 
 int main(void) {
-    test_toolbar_palette_scope();
+    test_official_theme_source();
     test_primary_face(false);
     test_primary_face(true);
     test_settings_palette(false);
     test_settings_palette(true);
+    test_toolbar_finish_icons(false);
+    test_toolbar_finish_icons(true);
     test_invalidation();
-    puts("6 UI palette tests passed");
+    puts("8 UI palette tests passed");
 }

@@ -36,6 +36,8 @@ UiPalette ui_palette(BOOL dark, BOOL high_contrast) {
         .hint_ink = GetSysColor(COLOR_WINDOWTEXT),
         .warning = GetSysColor(COLOR_WINDOWTEXT),
         .success = GetSysColor(COLOR_HIGHLIGHT),
+        .danger = GetSysColor(COLOR_WINDOWTEXT),
+        .confirm = GetSysColor(COLOR_WINDOWTEXT),
         .high_contrast = TRUE
     };
     return ui_normal_palette(dark != FALSE);
@@ -180,9 +182,11 @@ int canvas_render(Canvas *c, const Image *base, const History *h, const Mark *dr
 }
 
 static const WCHAR *const labels[] = {
-    L"形状", L"箭头", L"自由画笔", L"文字", L"颜色", L"撤销（Ctrl+Z）", L"重做", L"保存 PNG（Ctrl+S）", L"复制（Enter）"
+    L"形状", L"箭头", L"自由画笔", L"文字", L"颜色", L"撤销（Ctrl+Z）", L"重做", L"保存 PNG（Ctrl+S）",
+    L"取消（Esc）", L"复制并完成（Enter）"
 };
-static const WCHAR *const shape_labels[] = {L"矩形", L"圆", L"椭圆", L"三角形", L"菱形"};
+_Static_assert(ARRAYSIZE(labels) == BAR_BUTTONS && ACT_COPY + 1 == BAR_BUTTONS, "toolbar action count");
+static const WCHAR *const shape_labels[] = {L"矩形", L"圆形", L"椭圆", L"三角形", L"菱形"};
 static const WCHAR *const color_labels[] = {L"红色", L"蓝色", L"绿色", L"黄色", L"深色", L"白色"};
 
 static const WCHAR *action_label(int action) {
@@ -202,7 +206,6 @@ static void draw_icon(const DRAWITEMSTRUCT *item, const Panel *p) {
     if (!action_label(action)) return;
     int saved = SaveDC(dc);
     if (!saved) return;
-    BOOL is_confirm = action == ACT_COPY;
     BOOL selected = (action == ACT_SHAPES && p->tool <= DIAMOND) ||
                     (action == ACT_ARROW && p->tool == ARROW) || (action == ACT_PEN && p->tool == PEN) ||
                     (action == ACT_TEXT && p->tool == TEXT) || action == ACT_RECTANGLE + (int)p->shape ||
@@ -221,38 +224,58 @@ static void draw_icon(const DRAWITEMSTRUCT *item, const Panel *p) {
     int dpi = (int)GetDpiForWindow(p->window);
     if (!dpi) dpi = 96;
     int w = r.right - r.left, h = r.bottom - r.top, extent = w < h ? w : h;
-    int inset = MulDiv(2, dpi, 96);
-    if (inset > extent / 16) inset = extent / 16;
+    // The state block is compact inside the full-cell hit target: a 30 DIP block in a
+    // 40 DIP cell. AA glyph tiles stay well inside it, so no face color leaks at edges.
+    int inset = MulDiv(4, dpi, 96);
+    if (inset > extent / 8) inset = extent / 8;
     RECT state = r;
     InflateRect(&state, -inset, -inset);
-    int radius = MulDiv(9, dpi, 96);
-    if (radius > extent / 3) radius = extent / 3;
+    int radius = MulDiv(6, dpi, 96);
+    if (radius > extent / 4) radius = extent / 4;
     BOOL hover = hot && !disabled && !active;
 
-    COLORREF face = c->surface;
-    COLORREF ink = disabled ? c->muted : c->ink;
-    if (is_confirm && !disabled) {
-        UiFace cta = ui_accent_face(c, pressed || (c->high_contrast && hot));
-        face = cta.fill;
-        ink = cta.ink;
-        if (face != c->surface || c->high_contrast)
-            ui_aa_round_rect(dc, state, radius, c->surface, face,
-                             c->high_contrast ? c->ink : face, c->high_contrast);
-    } else {
-        face = active ? (pressed ? c->pressed : c->active) :
-               hover && !c->high_contrast ? c->hover : c->surface;
-        if (face != c->surface)
-            ui_aa_round_rect(dc, state, radius, c->surface, face, face, FALSE);
-        ink = disabled ? c->muted : active ? c->active_ink : c->ink;
+    COLORREF face = active ? (pressed ? c->pressed : c->active) :
+                    hover && !c->high_contrast ? c->hover : c->surface;
+    if (face != c->surface)
+        ui_aa_round_rect(dc, state, radius, c->surface, face, face, FALSE);
+    // A 1 DIP anti-aliased ring hugs the state block and stays clear of the 18 DIP glyph.
+    BOOL focused = (item->itemState & ODS_FOCUS) != 0;
+    if (focused && !disabled && !c->high_contrast) {
+        RECT ring = state;
+        InflateRect(&ring, -1, -1);
+        int ring_radius = radius > 2 ? radius - 1 : 2;
+        if (ring.right - ring.left >= 2 * ring_radius && ring.bottom - ring.top >= 2 * ring_radius)
+            ui_aa_round_rect(dc, ring, ring_radius, face, face, c->focus, TRUE);
+    }
+    COLORREF ink = disabled ? c->muted : active ? c->active_ink : c->ink;
+    if (!disabled && !c->high_contrast) {
+        if (action == ACT_CANCEL) ink = c->danger;
+        if (action == ACT_COPY) ink = c->confirm;
     }
 
-    aa_glyph(dc, r, dpi, action, p, ink, face);
-    if (hover && c->high_contrast && !is_confirm) {
+    if (action >= ACT_RECTANGLE && action < ACT_RECTANGLE + SHAPES) {
+        MenuItemLayout row = editor_menu_item((Rect){r.left, r.top, r.right, r.bottom}, dpi);
+        int shape = action - ACT_RECTANGLE;
+        aa_tile(dc, row.icon, shape_glyphs[shape], shape == ELLIPSE, FALSE, 0, 0, ink, face,
+                19 * GLYPH_GRID / 10);
+        if (selected)
+            aa_tile(dc, row.check, action_glyphs[ACT_COPY], FALSE, FALSE, 0, 0, ink, face,
+                    24 * GLYPH_GRID / 10);
+        RECT label = {row.text.left, row.text.top, row.text.right, row.text.bottom};
+        SelectObject(dc, p->menu_font ? p->menu_font : GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, ink);
+        DrawTextW(dc, action_label(action), -1, &label, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    } else {
+        aa_glyph(dc, r, dpi, action, p, ink, face);
+    }
+    if (hover && c->high_contrast) {
         SelectObject(dc, GetStockObject(NULL_BRUSH));
         SetDCPenColor(dc, c->ink);
         RoundRect(dc, state.left, state.top, state.right, state.bottom, radius * 2, radius * 2);
     }
-    if (item->itemState & ODS_FOCUS) DrawFocusRect(dc, &state);
+    // High contrast keeps the system dotted rectangle instead of a theme ring.
+    if (focused && c->high_contrast) DrawFocusRect(dc, &state);
     RestoreDC(dc, saved);
 }
 
@@ -299,20 +322,23 @@ static LRESULT CALLBACK panel_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             SetDCPenColor(dc, ui_colors.edge);
             int dpi = (int)GetDpiForWindow(w);
             if (!dpi) dpi = 96;
-            int radius = MulDiv(12, dpi, 96);
+            int radius = MulDiv(10, dpi, 96);
             if (r.right < radius * 2 || r.bottom < radius * 2) Rectangle(dc, 0, 0, r.right, r.bottom);
             else ui_aa_round_rect(dc, r, radius, ui_colors.surface, ui_colors.surface, ui_colors.edge, TRUE);
             // Separate colors, history, and export without individual button borders.
             if (p && p->buttons[ACT_COPY] && GetDlgCtrlID(p->buttons[0]) == ACT_SHAPES + 1) {
                 SetDCPenColor(dc, ui_colors.high_contrast ? ui_colors.edge : ui_colors.card_edge);
-                for (int i = ACT_UNDO; i <= ACT_SAVE; i += ACT_SAVE - ACT_UNDO) {
+                const int groups[] = {ACT_UNDO, ACT_SAVE};
+                for (size_t g = 0; g < ARRAYSIZE(groups); ++g) {
+                    int i = groups[g];
                     RECT left, right;
                     if (!GetWindowRect(p->buttons[i-1], &left) || !GetWindowRect(p->buttons[i], &right) ||
-                        left.top != right.top || right.left <= left.right + 2) continue;
+                        left.top != right.top || right.left <= left.right) continue;
                     POINT at = {(left.right + right.left) / 2, right.top};
                     if (!ScreenToClient(w, &at)) continue;
+                    // Shorter, lighter group divider: 16 DIP inside the 40 DIP row.
                     int height = right.bottom - right.top;
-                    int inset = (height - MulDiv(20, dpi, 96)) / 2;
+                    int inset = (height - MulDiv(16, dpi, 96)) / 2;
                     if (inset < 1) inset = height / 4;
                     MoveToEx(dc, at.x, at.y + inset, NULL);
                     LineTo(dc, at.x, at.y + height - inset);
@@ -345,15 +371,25 @@ static void panel_corner(HWND w, Dock d) {
     Rect b = d.bounds;
     int dpi = (int)GetDpiForWindow(w);
     if (!dpi) dpi = 96;
-    int radius = d.cell >= 24 ? MulDiv(24, dpi, 96) : 0;
+    // CreateRoundRectRgn takes the corner diameter; keep it 2x the painted 10 DIP radius.
+    int radius = d.cell >= 24 ? MulDiv(20, dpi, 96) : 0;
     HRGN corner = radius ? CreateRoundRectRgn(0, 0, b.right-b.left+1, b.bottom-b.top+1, radius, radius) : NULL;
     if (!SetWindowRgn(w, corner, FALSE) && corner) DeleteObject(corner);
 }
 
 static BOOL place_panel_button(HWND w, Dock d, int index) {
-    int pad = d.cell >= 24 ? (d.cell >= 40 ? 4 : 2) : 0;
-    return SetWindowPos(w, NULL, index % d.cols * d.cell + pad, index / d.cols * d.cell + pad,
-        d.cell - 2 * pad, d.cell - 2 * pad, SWP_NOACTIVATE | SWP_NOZORDER);
+    int action = GetDlgCtrlID(w) - 1;
+    if (action >= ACT_RECTANGLE && action < ACT_RECTANGLE + SHAPES)
+        return SetWindowPos(w, NULL, d.inset, d.inset + index * d.cell,
+            d.bounds.right - d.bounds.left - 2 * d.inset, d.cell, SWP_NOACTIVATE | SWP_NOZORDER);
+    // The grid cell less the card's 1 DIP edge is the Win32 hit target; draw_icon paints
+    // a still smaller block, so the clickable area stays far larger than what is drawn.
+    // The child has no monitor yet; follow the panel that is already placed.
+    UINT dpi = GetDpiForWindow(GetParent(w));
+    int edge = dpi ? MulDiv(1, (int)dpi, 96) : 1;
+    if (2 * edge >= d.cell) edge = 0;
+    return SetWindowPos(w, NULL, index % d.cols * d.cell + edge, index / d.cols * d.cell + edge,
+        d.cell - 2 * edge, d.cell - 2 * edge, SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
 BOOL move_panel(Panel *p, Dock from, Dock to) {
@@ -380,6 +416,13 @@ BOOL open_panel(Panel *p, HINSTANCE instance, HWND owner, Dock d, int first, int
         owner, NULL, instance, p);
     if (!p->window) return FALSE;
     panel_corner(p->window, d);
+    if (first == ACT_RECTANGLE) {
+        UINT dpi = GetDpiForWindow(p->window);
+        int height = MulDiv(15, dpi ? (int)dpi : 96, 96);
+        if (height > d.cell) height = d.cell;
+        p->menu_font = CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    }
     HWND tip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, NULL,
         WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT,
         CW_USEDEFAULT, CW_USEDEFAULT, p->window, NULL, instance, NULL);
@@ -413,6 +456,7 @@ BOOL open_panel(Panel *p, HINSTANCE instance, HWND owner, Dock d, int first, int
 
 void close_panel(Panel *p) {
     if (p->window) DestroyWindow(p->window);
+    if (p->menu_font) DeleteObject(p->menu_font);
     *p = (Panel){0};
 }
 

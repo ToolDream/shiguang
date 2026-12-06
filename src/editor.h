@@ -4,7 +4,7 @@
 #include <wchar.h>
 
 typedef enum { RECTANGLE, CIRCLE, ELLIPSE, TRIANGLE, DIAMOND, ARROW, PEN, TEXT } Tool;
-enum { BAR_BUTTONS = 9, SHAPES = 5, COLORS = 6 };
+enum { BAR_BUTTONS = 10, SHAPES = 5, COLORS = 6 };
 typedef struct { int x, y; } EditPoint;
 typedef struct {
     Tool tool;
@@ -23,10 +23,15 @@ int history_undo(History *history);
 int history_redo(History *history);
 void history_clear(History *history);
 
-typedef struct { Rect bounds; int cols, cell; } Dock;
+// Icon grids leave inset at 0. A vertical list (cols == 1) places full-width rows of
+// height cell, starting inset pixels from each edge of bounds.
+typedef struct { Rect bounds; int cols, cell, inset; } Dock;
 size_t editor_screen(Rect area, const Rect *screens, size_t count);
 Dock editor_dock(Rect area, Rect screen, int dpi, int gap, int buttons);
 Dock editor_popup(Dock bar, Rect screen, int gap, int buttons);
+Dock editor_menu(Dock bar, Rect screen, int dpi, int gap, int rows);
+typedef struct { Rect icon, text, check; } MenuItemLayout;
+MenuItemLayout editor_menu_item(Rect row, int dpi);
 typedef struct { Rect icon, badge; } GlyphLayout;
 GlyphLayout editor_glyph_layout(Rect button, int dpi, int menu);
 // Top, bottom, left, right stripes of the real selection, clipped to one surface.

@@ -1,6 +1,6 @@
 # 下载并校验 Nim 官方 MinGW-w64 发行包，只把其中的 bin 目录加入后续步骤的 PATH。
 # 两个摘要都由本仓库在本机实际下载核对过，与官方 mingw64.7z.sha256 一致。
-# 参考固定 Leaf 提交 df53b244383bc79abd3d8a035d4ac29636602444 的 Windows 编译链准备方式。
+# 参考固定 Leaf 提交 7e42bff0d1e7c91f936a3212946c06bcff1f1ff2 的 Windows 编译链准备方式。
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 

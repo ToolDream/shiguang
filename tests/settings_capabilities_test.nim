@@ -1,4 +1,5 @@
 import leaf
+import leaf/ui/tokens
 import leaf/[backend, backend_session, native_theme]
 import leaf/styles
 import std/[options, os, strutils, tables, tempfiles, times]
@@ -603,8 +604,10 @@ block:
 
 block:
   # Select popup color remap contract (High Contrast system colors + Light/Dark).
-  let lightLeaf = palette(shadcnLight)
-  let darkLeaf = palette(shadcnDark)
+  # The app runs the official Pine Paper preset, so Leaf paints the popup from these
+  # leafLight/leafDark tokens; the remap only substitutes Windows system colors in HC.
+  let lightLeaf = palette(leafLight)
+  let darkLeaf = palette(leafDark)
   let hcTarget = SelectPopupColors(
     surface: 0x000000'u32, active: 0x00ffff'u32, border: 0xffffff'u32,
     ink: 0xffffff'u32, activeInk: 0x000000'u32, muted: 0x00ff00'u32)
@@ -622,6 +625,70 @@ block:
     doAssert remapSelectBrush(st, colorRef(leafPal.line), lightLeaf, darkLeaf, hcTarget) == hcTarget.border
     doAssert not st.rowHighlighted
   echo "Select popup high-contrast color remap contract passed"
+
+block:
+  # Shiguang opts into Leaf's official Pine Paper preset and follows the OS mode.
+  # A renamed legacy theme, or a private palette, cannot satisfy these relations.
+  doAssert settingsTheme == pinePaperTheme(ThemeMode.system)
+  doAssert resolveNativeTheme(settingsTheme, systemDark = false) == leafLight
+  doAssert resolveNativeTheme(settingsTheme, systemDark = true) == leafDark
+  doAssert settingsTheme.preset == ThemePreset.pinePaper
+  doAssert settingsTheme.surface == SurfacePreset.warm
+  doAssert sameThemeFamily(leafLight, leafDark)
+  doAssert leafLight.withColorMode(UiColorMode.dark) == leafDark
+  doAssert leafDark.withColorMode(UiColorMode.light) == leafLight
+  echo "Official Pine Paper theme resolution and OS mode follow passed"
+
+block:
+  # src/leaf_theme_tokens.h feeds the C toolbar/settings chrome. It must stay a
+  # generated copy of Leaf's official tokens, not a hand-copied palette.
+  proc themeTokens(theme: NativeTheme): seq[(string, uint32)] =
+    let p = uiPalette(theme)
+    let s = semanticStatus(theme)
+    result = @[
+      ("BACKGROUND", rgb24(p[UiColorToken.background])),
+      ("FOREGROUND", rgb24(p[UiColorToken.foreground])),
+      ("CARD", rgb24(p[UiColorToken.card])),
+      ("POPOVER", rgb24(p[UiColorToken.popover])),
+      ("PRIMARY", rgb24(p[UiColorToken.primary])),
+      ("PRIMARY_FOREGROUND", rgb24(p[UiColorToken.primaryForeground])),
+      ("SECONDARY", rgb24(p[UiColorToken.secondary])),
+      ("MUTED", rgb24(p[UiColorToken.muted])),
+      ("MUTED_FOREGROUND", rgb24(p[UiColorToken.mutedForeground])),
+      ("ACCENT", rgb24(p[UiColorToken.accent])),
+      ("ACCENT_FOREGROUND", rgb24(p[UiColorToken.accentForeground])),
+      ("DESTRUCTIVE", rgb24(p[UiColorToken.destructive])),
+      ("BORDER", rgb24(p[UiColorToken.border])),
+      ("INPUT", rgb24(p[UiColorToken.input])),
+      ("RING", rgb24(p[UiColorToken.ring])),
+      ("ACCENT_HOVER", s.accentHover),
+      ("BORDER_STRONG", s.borderStrong),
+      ("SUCCESS", s.success),
+      ("WARNING", s.warning),
+      ("DANGER", s.danger)]
+  # Copied into the executable at compile time: the cross-built Windows test must
+  # not depend on the Linux build path (or on the checkout being next to it).
+  const header = block:
+    # currentSourcePath() is target-styled when cross-compiling, and path joins use
+    # the target separator, so build the host path with plain '/' characters.
+    let p = currentSourcePath().replace('\\', '/')
+    staticRead(p[0 .. p.rfind('/')] & "../src/leaf_theme_tokens.h")
+  for (mode, theme) in [("LIGHT", leafLight), ("DARK", leafDark)]:
+    for (name, value) in themeTokens(theme):
+      let define = "#define SG_THEME_" & mode & "_" & name & " 0x" &
+        toHex(value, 6).toUpperAscii & "u"
+      doAssert define in header, "leaf_theme_tokens.h 缺少：" & define
+  echo "leaf_theme_tokens.h matches Leaf's Pine Paper tokens"
+
+block:
+  # desktop_win.c 把 Leaf UiRole 序数 +1 存进 Leaf.Ui.Role 窗口属性，五个常量是 C 侧硬编码；
+  # Leaf 只承诺追加角色不改已有序数，这里钉住这五个值，序数漂移要在 CI 就失败。
+  doAssert ord(UiRole.card) + 1 == 3, "Leaf UiRole.card 序数变了"
+  doAssert ord(UiRole.badge) + 1 == 17, "Leaf UiRole.badge 序数变了"
+  doAssert ord(UiRole.separator) + 1 == 18, "Leaf UiRole.separator 序数变了"
+  doAssert ord(UiRole.kbd) + 1 == 25, "Leaf UiRole.kbd 序数变了"
+  doAssert ord(UiRole.selectTrigger) + 1 == 47, "Leaf UiRole.selectTrigger 序数变了"
+  echo "Leaf UiRole ordinals behind desktop_win.c are unchanged"
 
 when defined(windows) and defined(amd64):
   {.push stdcall, dynlib: "user32.dll", importc, raises: [].}

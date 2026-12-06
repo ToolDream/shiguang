@@ -530,7 +530,7 @@ static void position_hint(BOOL editing) {
         if (area.left < b.left || area.left >= b.right || area.top > b.bottom) continue;
         int dpi = (int)GetDpiForWindow(surfaces[i].window);
         if (!dpi) dpi = 96;
-        int w = MulDiv(editing ? 136 : 108, dpi, 96), h = MulDiv(24, dpi, 96);
+        int w = MulDiv(108, dpi, 96), h = MulDiv(24, dpi, 96);
         int gap = MulDiv(5, dpi, 96);
         int x = area.left, y = area.top - h - gap;
         if (b.right - b.left < w || b.bottom - b.top < h) continue;
@@ -571,6 +571,19 @@ static BOOL draw_selection_edges(HDC dc, Rect screen, Rect area, Rect dirty) {
     Rect edges[4];
     selection_edges(area, dirty, edges);
     int64_t width = (int64_t)area.right - area.left, height = (int64_t)area.bottom - area.top;
+    // Preserve the contrasting pattern for tiny selections and high-contrast themes.
+    if (!ui_colors.high_contrast && width >= 8 && height >= 8) {
+        HBRUSH brush = GetStockObject(DC_BRUSH);
+        COLORREF old = SetDCBrushColor(dc, ui_colors.accent);
+        BOOL ok = TRUE;
+        for (int i = 0; i < 4 && ok; ++i) {
+            Rect e = edges[i];
+            RECT r = {e.left - screen.left, e.top - screen.top, e.right - screen.left, e.bottom - screen.top};
+            if (!rect_empty(e)) ok = FillRect(dc, &r, brush) != 0;
+        }
+        SetDCBrushColor(dc, old);
+        return ok;
+    }
     if (width == 1 && height == 1) {
         int x = area.left - screen.left, y = area.top - screen.top;
         if (!PtVisible(dc, x, y)) return TRUE;
@@ -682,48 +695,23 @@ static BOOL draw_preview(HDC dc, const RECT *dirty, size_t i) {
     return draw_selection_edges(dc, b, area, selected);
 }
 
-static COLORREF blend_rgb(COLORREF bg, COLORREF fg, int alpha255) {
-    if (alpha255 <= 0) return bg;
-    if (alpha255 >= 255) return fg;
-    int inv = 255 - alpha255;
-    int r = (GetRValue(fg) * alpha255 + GetRValue(bg) * inv + 127) / 255;
-    int g = (GetGValue(fg) * alpha255 + GetGValue(bg) * inv + 127) / 255;
-    int b = (GetBValue(fg) * alpha255 + GetBValue(bg) * inv + 127) / 255;
-    return RGB(r, g, b);
-}
-
 static void paint_grips(HDC dc, Rect screen) {
     if (phase != EDITING || adjust_mode || !base.bgra) return;
     EditPoint grips[SELECTION_GRIPS];
     selection_grips(selection, desktop_bounds, grips);
-    COLORREF ring = ui_colors.high_contrast ? RGB(0, 0, 0) : ui_colors.accent;
-    COLORREF core = RGB(255, 255, 255);
+    HBRUSH brush = GetStockObject(DC_BRUSH);
+    COLORREF old = GetDCBrushColor(dc);
     for (int i = 0; i < SELECTION_GRIPS; ++i) {
         Rect a = grip_rect(grips[i]);
         if (rect_empty(intersect_rect(a, screen))) continue;
-        int cx = grips[i].x - screen.left, cy = grips[i].y - screen.top;
-        for (int dy = -GRIP_RADIUS; dy <= GRIP_RADIUS; ++dy) {
-            for (int dx = -GRIP_RADIUS; dx <= GRIP_RADIUS; ++dx) {
-                int px = cx + dx, py = cy + dy;
-                int d2 = dx * dx + dy * dy;
-                if (d2 > 18) continue;
-                COLORREF color;
-                if (d2 <= 4) {
-                    color = core;
-                } else if (d2 <= 6) {
-                    color = blend_rgb(core, ring, 140);
-                } else if (d2 <= 13) {
-                    color = ring;
-                } else {
-                    COLORREF under = GetPixel(dc, px, py);
-                    if (under == CLR_INVALID) continue;
-                    int alpha = d2 <= 16 ? 175 : 70;
-                    color = blend_rgb(under, ring, alpha);
-                }
-                SetPixelV(dc, px, py, color);
-            }
-        }
+        RECT r = {a.left - screen.left, a.top - screen.top, a.right - screen.left, a.bottom - screen.top};
+        SetDCBrushColor(dc, ui_colors.high_contrast ? ui_colors.ink : ui_colors.accent);
+        FillRect(dc, &r, brush);
+        InflateRect(&r, -2, -2);
+        SetDCBrushColor(dc, ui_colors.high_contrast ? ui_colors.surface : RGB(255, 255, 255));
+        FillRect(dc, &r, brush);
     }
+    SetDCBrushColor(dc, old);
 }
 
 static HFONT hint_ui_font(int height) {
@@ -742,7 +730,10 @@ static BOOL paint_escape_hint(HDC dc, size_t i) {
     SelectObject(dc, GetStockObject(DC_BRUSH));
     SelectObject(dc, GetStockObject(DC_PEN));
     SetDCBrushColor(dc, ui_colors.hint);
-    SetDCPenColor(dc, ui_colors.high_contrast ? ui_colors.ink : ui_colors.hint);
+    // Dark keeps a hairline so the plate separates from the captured screen; light is unchanged.
+    BOOL hint_dark = GetRValue(ui_colors.surface) < 128;
+    SetDCPenColor(dc, ui_colors.high_contrast ? ui_colors.ink
+                                                : (hint_dark ? ui_colors.edge : ui_colors.hint));
     int radius = (box.bottom - box.top) / 2;
     BOOL ok = RoundRect(dc, box.left, box.top, box.right, box.bottom, radius, radius);
     HFONT *font = &surfaces[i].hint_font;
@@ -753,7 +744,7 @@ static BOOL paint_escape_hint(HDC dc, size_t i) {
     SetTextColor(dc, ui_colors.hint_ink);
     wchar_t label[64];
     Rect area = visible_selection();
-    ok = ok && swprintf(label, ARRAYSIZE(label), base.bgra ? L"%d × %d  ·  Esc" : L"%d × %d",
+    ok = ok && swprintf(label, ARRAYSIZE(label), L"%d × %d",
         area.right - area.left, area.bottom - area.top) > 0 &&
         DrawTextW(dc, label, -1, &box, DT_VCENTER | DT_CENTER | DT_SINGLELINE | DT_NOPREFIX) != 0;
     return RestoreDC(dc, saved) && ok;
@@ -1013,20 +1004,35 @@ static void editor_output(BOOL save) {
 
 static void dismiss_popup(void) {
     close_panel(&popup);
+    if (toolbar.shapes_open) {
+        toolbar.shapes_open = FALSE;
+        InvalidateRect(toolbar.buttons[ACT_SHAPES], NULL, FALSE);
+    }
     popup_kind = 0;
 }
 
 static void editor_action(int action) {
-    if (phase != EDITING || drawing || adjust_mode || !commit_text()) return;
+    if (phase != EDITING) return;
+    if (action == ACT_CANCEL) {
+        capture_escape();
+        return;
+    }
+    if (drawing || adjust_mode || !commit_text()) return;
     if (action == ACT_SHAPES || action == ACT_COLOR) {
         int prior = popup_kind;
         dismiss_popup();
         if (prior == action + 1) return;
         BOOL shapes = action == ACT_SHAPES;
         int count = shapes ? SHAPES : COLORS;
-        Dock where = editor_popup(bar_dock, bar_screen, editor_gap, count);
+        UINT dpi = GetDpiForWindow(toolbar.window);
+        Dock where = shapes ? editor_menu(bar_dock, bar_screen, dpi ? (int)dpi : 96, editor_gap, count)
+                            : editor_popup(bar_dock, bar_screen, editor_gap, count);
         if (open_panel(&popup, instance, toolbar.window, where, shapes ? ACT_RECTANGLE : ACT_RED, count, editor_action)) {
             popup_kind = action + 1;
+            if (shapes) {
+                toolbar.shapes_open = TRUE;
+                InvalidateRect(toolbar.buttons[ACT_SHAPES], NULL, FALSE);
+            }
             update_panel(&popup, tool, shape, edit_color, FALSE, FALSE);
         } else notice(L"无法打开标注菜单，请重试。");
         return;
@@ -1417,6 +1423,7 @@ enum LeafUiRoleProp {
 static HWND settings_title, settings_brand;
 static SettingsPalette settings_colors;
 static BOOL settings_colors_ready;
+static BOOL settings_is_dark;  // Windows apps light/dark setting read with the palette.
 static const WCHAR settings_face_key[] = L"Shiguang.SettingsFace";
 static const WCHAR settings_bg_key[] = L"Shiguang.SettingsBg";
 static const WCHAR leaf_ui_role_key[] = L"Leaf.Ui.Role";
@@ -1461,6 +1468,7 @@ static BOOL refresh_settings_palette(void) {
     BOOL changed = !settings_colors_ready || !ui_settings_palette_equal(&settings_colors, &next);
     settings_colors = next;
     settings_colors_ready = TRUE;
+    settings_is_dark = dark;
     return changed;
 }
 
@@ -1593,6 +1601,16 @@ static void paint_tile(HWND w, HDC dc, RECT rect, const SettingsPalette *colors)
     DrawTextW(dc,suffix ? L"图片" : label,-1,&rect,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
 }
 
+// The HWND keeps its layout and click size; the painted control face is tighter so a
+// 32-36 DIP row reads as a 26-30 DIP control instead of a heavy block.
+static RECT settings_control_face(RECT r, int dpi, int dip) {
+    int height = r.bottom - r.top;
+    int want = MulDiv(dip, dpi, 96);
+    if (want <= 0 || want >= height) return r;
+    int inset = (height - want) / 2;
+    return (RECT){r.left, r.top + inset, r.right, r.bottom - inset};
+}
+
 static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
     RECT r;
     if (!GetClientRect(w, &r)) return;
@@ -1700,22 +1718,23 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
                 sys_hl ? c->active : (pressed ? c->pressed : (hot && !hc ? c->hover : c->surface)),
                 sys_hl ? c->active_ink : c->ink
             };
-            border = (!hc && (hot || pressed)) ? c->focus : c->edge;
+            border = (!hc && (hot || pressed)) ? c->focus : c->card_edge;
         }
-        ui_aa_round_rect(dc, r, MulDiv(6, dpi, 96), bg, face.fill, border, TRUE);
+        RECT face_r = settings_control_face(r, dpi, 28);
+        ui_aa_round_rect(dc, face_r, MulDiv(5, dpi, 96), bg, face.fill, border, TRUE);
         if (settings_fonts.body) SelectObject(dc, settings_fonts.body);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, face.ink);
         wchar_t caption[128] = {0};
         int n = GetWindowTextW(w, caption, ARRAYSIZE(caption));
-        RECT tr = r;
+        RECT tr = face_r;
         tr.left += MulDiv(12, dpi, 96);
         tr.right -= MulDiv(28, dpi, 96);
         if (n > 0 && tr.right > tr.left)
             DrawTextW(dc, caption, n, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         int chev = MulDiv(16, dpi, 96);
-        RECT cr = {r.right - MulDiv(8, dpi, 96) - chev, (r.bottom - chev) / 2,
-                   r.right - MulDiv(8, dpi, 96), (r.bottom + chev) / 2};
+        RECT cr = {face_r.right - MulDiv(8, dpi, 96) - chev, (face_r.bottom - chev) / 2,
+                   face_r.right - MulDiv(8, dpi, 96), (face_r.bottom + chev) / 2};
         COLORREF chev_ink = hc ? face.ink : c->muted;
         ui_aa_chevron_down(dc, cr, face.fill, chev_ink, dpi);
     } else if (id == SETTINGS_NAV_ACTIVE || id == SETTINGS_NAV_IDLE) {
@@ -1728,16 +1747,21 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         } else {
             ink = active ? c->active_ink : (hot ? c->ink : c->muted);
         }
+        RECT nav_face = settings_control_face(r, dpi, 30);
         if (fill != bg || (hc && active))
-            ui_aa_round_rect(dc, r, MulDiv(8, dpi, 96), bg, fill,
+            ui_aa_round_rect(dc, nav_face, MulDiv(6, dpi, 96), bg, fill,
                              hc ? c->ink : fill, hc && active);
         if (active) {
             int bar_w = MulDiv(3, dpi, 96);
             if (bar_w < 2) bar_w = 2;
-            int bar_h = MulDiv(20, dpi, 96);
-            if (bar_h > r.bottom - MulDiv(8, dpi, 96)) bar_h = r.bottom - MulDiv(8, dpi, 96);
+            int bar_h = MulDiv(14, dpi, 96);
+            int room = nav_face.bottom - nav_face.top - MulDiv(6, dpi, 96);
+            if (bar_h > room) bar_h = room;
             if (bar_h > 4) {
-                RECT bar = {r.left, (r.bottom - bar_h) / 2, r.left + bar_w, (r.bottom + bar_h) / 2};
+                // Keep 3 DIP clear of the focus ring on the band edge.
+                int bar_x = nav_face.left + MulDiv(3, dpi, 96);
+                RECT bar = {bar_x, (nav_face.top + nav_face.bottom - bar_h) / 2,
+                            bar_x + bar_w, (nav_face.top + nav_face.bottom + bar_h) / 2};
                 COLORREF bar_color = hc ? c->active_ink : c->accent;
                 ui_aa_round_rect(dc, bar, bar_w, fill, bar_color, bar_color, FALSE);
             }
@@ -1745,11 +1769,13 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         wchar_t caption[128] = {0};
         GetWindowTextW(w, caption, ARRAYSIZE(caption));
         BOOL is_updates = !wcsncmp(caption, L"软件更新", 4);
+        BOOL is_transfer = !wcsncmp(caption, L"传输", 2);
         BOOL has_badge = is_updates && wcsstr(caption, L"新版本") != NULL;
         int icon_side = MulDiv(15, dpi, 96);
         int icon_x = MulDiv(13, dpi, 96);
-        int icon_y = (r.bottom - icon_side) / 2;
-        ui_aa_nav_icon(dc, icon_x, icon_y, icon_side, is_updates, fill, ink, dpi);
+        int icon_y = (nav_face.top + nav_face.bottom - icon_side) / 2;
+        ui_aa_nav_icon(dc, icon_x, icon_y, icon_side, is_transfer ? 2 : (is_updates ? 1 : 0),
+                       fill, ink, dpi);
         HFONT font = active ? settings_fonts.status_bold : settings_fonts.body;
         if (font) SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
@@ -1759,8 +1785,8 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         tr.right -= MulDiv(8, dpi, 96);
         if (has_badge) {
             int bw = MulDiv(40, dpi, 96), bh = MulDiv(18, dpi, 96);
-            RECT br = {r.right - bw - MulDiv(8, dpi, 96), (r.bottom - bh) / 2,
-                       r.right - MulDiv(8, dpi, 96), (r.bottom + bh) / 2};
+            RECT br = {r.right - bw - MulDiv(8, dpi, 96), (nav_face.top + nav_face.bottom - bh) / 2,
+                       r.right - MulDiv(8, dpi, 96), (nav_face.top + nav_face.bottom + bh) / 2};
             COLORREF bfill = hc ? c->surface : (active ? c->accent : c->active);
             COLORREF bink = hc ? c->ink : (active ? c->accent_ink : c->active_ink);
             ui_aa_round_rect(dc, br, bh / 2, fill, bfill, hc ? c->ink : bfill, hc);
@@ -1846,6 +1872,7 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
             face = ui_settings_accent_face(c, pressed || (hc && hot));
             border = hc ? c->ink : face.fill;
         } else if (keycap) {
+            // A filled, slightly squarer chip: distinct from the outline secondary button.
             face = (UiFace){c->keycap, c->ink};
             border = c->edge;
         } else {
@@ -1854,17 +1881,20 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
                 sys_hl ? c->active : (pressed ? c->pressed : (hot && !hc ? c->hover : c->surface)),
                 sys_hl ? c->active_ink : c->ink
             };
-            border = (!hc && (hot || pressed)) ? c->focus : c->edge;
+            // A single light outline at rest; hover/press still show the focus ring color.
+            border = (!hc && (hot || pressed)) ? c->focus : c->card_edge;
         }
-        int rad = MulDiv(accent ? 7 : 6, dpi, 96);
-        ui_aa_round_rect(dc, r, rad, bg, face.fill, border, !accent || hc);
+        // Secondary rows read as 26-28 DIP controls; keycaps stay slimmer than before.
+        RECT face_r = settings_control_face(r, dpi, keycap ? 26 : 28);
+        int rad = MulDiv(accent ? 5 : (keycap ? 3 : 4), dpi, 96);
+        ui_aa_round_rect(dc, face_r, rad, bg, face.fill, border, !accent || hc);
         HFONT font = accent ? settings_fonts.status_bold : settings_fonts.body;
         if (font) SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, face.ink);
         wchar_t caption[128] = {0};
         int n = GetWindowTextW(w, caption, ARRAYSIZE(caption));
-        if (n) DrawTextW(dc, caption, n, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (n) DrawTextW(dc, caption, n, &face_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     } else {
         wchar_t caption[192] = {0};
         int n = GetWindowTextW(w, caption, ARRAYSIZE(caption));
@@ -1939,9 +1969,16 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         !(SendMessageW(w, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
         RECT fr;
         GetClientRect(w, &fr);
-        int rad = MulDiv(id == SETTINGS_NAV_ACTIVE || id == SETTINGS_NAV_IDLE ? 8 : 6, dpi, 96) * 2;
+        // Hug the painted control, not the (larger) click box, so the ring never floats.
+        if (id == SETTINGS_NAV_ACTIVE || id == SETTINGS_NAV_IDLE)
+            fr = settings_control_face(fr, dpi, 30);
+        else if (id == SETTINGS_SECONDARY_BTN || id == SETTINGS_ACCENT_BTN || id == SETTINGS_KEYCAP)
+            fr = settings_control_face(fr, dpi, id == SETTINGS_KEYCAP ? 26 : 28);
+        else if (id == SETTINGS_SELECT_TRIGGER)
+            fr = settings_control_face(fr, dpi, 28);
+        int rad = MulDiv(id == SETTINGS_NAV_ACTIVE || id == SETTINGS_NAV_IDLE ? 6 : 5, dpi, 96) * 2;
         if (id == SETTINGS_SWITCH) {
-            int track_h = MulDiv(23, dpi, 96), track_w = MulDiv(42, dpi, 96);
+            int track_h = MulDiv(17, dpi, 96), track_w = MulDiv(34, dpi, 96);
             if (track_w > fr.right) track_w = fr.right;
             if (track_h > fr.bottom) track_h = fr.bottom;
             fr.left = fr.right - track_w;
@@ -2734,8 +2771,12 @@ void sg_update_set_available(int available) { update_available = available != 0;
 void sg_update_notice(const wchar_t *message) { notice(message); }
 int sg_settings_dark(void) {
     ensure_settings_palette();
-    return !settings_colors.high_contrast &&
-        settings_colors.surface == ui_settings_palette(true).surface;
+    return settings_is_dark && !settings_colors.high_contrast;
+}
+
+int sg_high_contrast(void) {
+    ensure_settings_palette();
+    return settings_colors.high_contrast;
 }
 int sg_update_can_restart(void) { return phase == IDLE && !menu_open && !recording_hook; }
 int sg_update_ui_ready(void) { return owner && settings && tray_ready; }

@@ -80,7 +80,7 @@ static Dock dock_grid(Rect screen, int preferred, int buttons) {
     for (int cell = min(preferred, min(w, h)); cell > 0; --cell) {
         int cols = min(buttons, w / cell);
         int rows = (buttons + cols - 1) / cols;
-        if (rows <= h / cell) return (Dock){{0, 0, cell * cols, cell * rows}, cols, cell};
+        if (rows <= h / cell) return (Dock){{0, 0, cell * cols, cell * rows}, cols, cell, 0};
     }
     return (Dock){0};
 }
@@ -104,8 +104,7 @@ static Dock dock_bar(Rect area, Rect screen, int cell, int gap, int buttons) {
     return place(d, screen, area.right - d.bounds.right, y);
 }
 
-Dock editor_popup(Dock bar, Rect screen, int gap, int buttons) {
-    Dock d = dock_grid(screen, bar.cell, buttons);
+static Dock place_popup(Dock d, Dock bar, Rect screen, int gap) {
     Rect b = bar.bounds;
     int h = d.bounds.bottom, w = d.bounds.right;
     int y = b.bottom + gap;
@@ -118,23 +117,76 @@ Dock editor_popup(Dock bar, Rect screen, int gap, int buttons) {
     return place(d, screen, b.left, b.top - h);
 }
 
-static int popup_overlaps_bar(Dock bar, Rect screen, int gap, int buttons) {
-    Dock popup = editor_popup(bar, screen, gap, buttons);
-    return !rect_empty(intersect_rect(bar.bounds, popup.bounds));
+Dock editor_popup(Dock bar, Rect screen, int gap, int buttons) {
+    Dock d = dock_grid(screen, bar.cell, buttons);
+    if (!d.cell) return d;
+    return place_popup(d, bar, screen, gap);
+}
+
+Dock editor_menu(Dock bar, Rect screen, int dpi, int gap, int rows) {
+    int w = screen.right - screen.left, h = screen.bottom - screen.top;
+    if (rows <= 0 || w <= 0 || h <= 0) return (Dock){0};
+    int inset = min(scale96(6, dpi), (w - 1) / 2), row = scale96(34, dpi);
+    if (row * rows + 2 * inset > h) {
+        row = (h - 2 * inset) / rows;
+        if (row <= 0) {
+            inset = 0;
+            row = h / rows;
+        }
+    }
+    if (row <= 0) return (Dock){0};
+    Dock d = {{0, 0, min(scale96(160, dpi), w), row * rows + 2 * inset}, 1, row, inset};
+    Dock preferred = place_popup(d, bar, screen, gap);
+    if (rect_empty(intersect_rect(preferred.bounds, bar.bounds))) return preferred;
+    // Use the larger vertical gap before allowing the list to cover its trigger.
+    int room = max(bar.bounds.top - screen.top, screen.bottom - bar.bounds.bottom) - gap;
+    int minimum = scale96(16, dpi);  // The menu uses a 15 DIP label.
+    if (room < rows * minimum) return preferred;
+    d.inset = min(inset, (room - rows * minimum) / 2);
+    d.cell = min(row, (room - 2 * d.inset) / rows);
+    d.bounds.bottom = rows * d.cell + 2 * d.inset;
+    return place_popup(d, bar, screen, gap);
+}
+
+MenuItemLayout editor_menu_item(Rect row, int dpi) {
+    int w = row.right - row.left, h = row.bottom - row.top;
+    if (w <= 0 || h <= 0) return (MenuItemLayout){0};
+    // Same glyph size as the toolbar icons, shrinking only inside very short rows.
+    int side = max(0, min(w, min(scale96(18, dpi), h - 2 * (h / 8))));
+    int pad = scale96(10, dpi);
+    int x = row.left + min(pad, max(0, w - side)), y = row.top + (h - side) / 2;
+    MenuItemLayout l = {.icon = {x, y, x + side, y + side}};
+    int check = min(scale96(16, dpi), side);
+    int check_left = max(row.right - pad - check, l.icon.right);
+    check = max(0, min(check, row.right - check_left));  // Stay square inside the row.
+    int cy = row.top + (h - check) / 2;
+    l.check = (Rect){check_left, cy, check_left + check, cy + check};
+    int text_left = min(row.right, l.icon.right + pad);
+    l.text = (Rect){text_left, row.top, max(text_left, check_left - scale96(6, dpi)), row.bottom};
+    return l;
 }
 
 Dock editor_dock(Rect area, Rect screen, int dpi, int gap, int buttons) {
-    int cell = scale96(48, dpi);
-    Dock compact = dock_bar(area, screen, scale96(44, dpi), gap, buttons);
+    // A 40 DIP ordinary row is the default; narrow screens fall back to 36 DIP,
+    // whose 28 DIP state block still leaves the icon readable.
+    int cell = scale96(40, dpi);
+    Dock compact = dock_bar(area, screen, scale96(36, dpi), gap, buttons);
     if (screen.right - screen.left < buttons * cell || screen.bottom - screen.top < 2 * cell + gap)
         return compact;
 
     Dock full = dock_bar(area, screen, cell, gap, buttons);
-    // An anchor can leave neither vertical nor side room even when the screen fits two rows.
-    const int counts[] = {SHAPES, COLORS};
-    for (size_t i = 0; i < sizeof counts / sizeof *counts; ++i)
-        if (popup_overlaps_bar(full, screen, gap, counts[i]) &&
-            !popup_overlaps_bar(compact, screen, gap, counts[i])) return compact;
+    // Prefer compact if it preserves full-size shape rows or uncovers the color grid.
+    Dock shapes = editor_menu(full, screen, dpi, gap, SHAPES);
+    if (shapes.cell < scale96(32, dpi) || !rect_empty(intersect_rect(full.bounds, shapes.bounds))) {
+        Dock other = editor_menu(compact, screen, dpi, gap, SHAPES);
+        if (rect_empty(intersect_rect(compact.bounds, other.bounds)) && other.cell >= shapes.cell)
+            return compact;
+    }
+    Dock colors = editor_popup(full, screen, gap, COLORS);
+    if (!rect_empty(intersect_rect(full.bounds, colors.bounds))) {
+        colors = editor_popup(compact, screen, gap, COLORS);
+        if (rect_empty(intersect_rect(compact.bounds, colors.bounds))) return compact;
+    }
     return full;
 }
 
@@ -143,22 +195,23 @@ GlyphLayout editor_glyph_layout(Rect button, int dpi, int menu) {
     int extent = min(w, h);
     if (extent <= 0) return (GlyphLayout){0};
     int room = extent - 2 * (extent / 16);
-    int badge = min(scale96(6, dpi), room / 4);
-    int max_side = room - 2 * badge;
-    if (max_side <= 0) {
-        badge = 0;
+    int badge = min(scale96(8, dpi), room / 3);
+    int gap = badge ? min(scale96(1, dpi), badge) : 0;
+    int max_side = room - badge - gap;
+    if (max_side <= 0 || !badge) {
+        badge = gap = 0;
         max_side = room;
     }
-    // Keep main icon centered and equal-sized across plain and menu buttons.
-    int side = min(scale96(20, dpi), max_side);
-    int x = button.left + (w - side) / 2;
+    // Keep the main icon equal-sized across plain and menu buttons. A menu button
+    // centers the icon and a side chevron together; plain buttons center the icon.
+    int side = min(scale96(18, dpi), max_side);
+    int total = menu && badge ? side + gap + badge : side;
+    int x = button.left + (w - total) / 2;
     int y = button.top + (h - side) / 2;
     GlyphLayout layout = {.icon = {x, y, x + side, y + side}};
     if (menu && badge) {
-        int gap = max(0, (button.right - (x + side) - badge) / 4);
-        int bx = min(button.right - badge, x + side + gap);
-        int by = min(button.bottom - badge, y + side - badge / 3);
-        if (bx < x + side) bx = x + side;
+        // The chevron shares the glyph's optical centre instead of the row's.
+        int bx = x + side + gap, by = y + (side - badge) / 2;
         layout.badge = (Rect){bx, by, bx + badge, by + badge};
     }
     return layout;

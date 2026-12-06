@@ -31,9 +31,10 @@ static const Glyph action_glyphs[BAR_BUTTONS] = {
     [ACT_UNDO] = GLYPH_S(undo),
     [ACT_REDO] = GLYPH_S(redo),
     [ACT_SAVE] = GLYPH_S(save),
+    [ACT_CANCEL] = GLYPH_S(cancel),
     [ACT_COPY] = GLYPH_S(check),
 };
-static const Glyph caret_glyph = GLYPH_F(caret);
+static const Glyph caret_glyph = GLYPH_F(caret), caret_up_glyph = GLYPH_F(caret_up);
 
 #undef GLYPH_S
 #undef GLYPH_SF
@@ -72,7 +73,7 @@ static BOOL draw_glyph(HDC dc, Glyph glyph, BOOL squash, BOOL swatch_mode,
         // Pure saturated color dot + subtle outer halo ring (no heavy dark border).
         LOGBRUSH ring_lb = {BS_SOLID, ring_color, 0};
         pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
-                           11 * GLYPH_GRID / 10, &ring_lb, 0, NULL);
+                           10 * GLYPH_GRID / 10, &ring_lb, 0, NULL);
         ok = pen && SelectObject(dc, pen) &&
              draw_poly_path(dc, glyph.points, glyph.count, FALSE, 132, FALSE);
         if (ok) {
@@ -134,13 +135,21 @@ static void aa_glyph(HDC dc, RECT r, int dpi, int action, const Panel *p, COLORR
     const UiPalette *c = &ui_colors;
     COLORREF ring_color = c->high_contrast ? ink
         : (action == ACT_RED + p->color ? c->accent : c->edge);
-    int stroke_weight = action == ACT_COPY ? (24 * GLYPH_GRID / 10) : (19 * GLYPH_GRID / 10);
-    aa_tile(dc, layout.icon, glyph, !swatch_mode && shape == ELLIPSE, swatch_mode,
+    // X/check stay heavier for legibility; other glyphs lose a little weight at 18 DIP.
+    int stroke_weight = (action == ACT_COPY || action == ACT_CANCEL) ? (24 * GLYPH_GRID / 10) : (18 * GLYPH_GRID / 10);
+    // The arrow's tail pulls its optical mass left; nudge it 1 DIP to sit with the other glyphs.
+    Rect icon = layout.icon;
+    if (action == ACT_ARROW) {
+        int nudge = MulDiv(1, dpi, 96);
+        icon.left += nudge;
+        icon.right += nudge;
+    }
+    aa_tile(dc, icon, glyph, !swatch_mode && shape == ELLIPSE, swatch_mode,
             swatch_mode ? palette[index] : 0, ring_color, ink, face, stroke_weight);
     if (!rect_empty(layout.badge)) {
         COLORREF badge_ink = c->high_contrast ? ink
             : (action == ACT_SHAPES && p->tool <= DIAMOND ? c->active_ink : c->muted);
-        aa_tile(dc, layout.badge, caret_glyph, FALSE, FALSE, 0, 0, badge_ink, face, 0);
+        aa_tile(dc, layout.badge, action == ACT_SHAPES && p->shapes_open ? caret_up_glyph : caret_glyph, FALSE, FALSE, 0, 0, badge_ink, face, 0);
     }
 }
 #endif

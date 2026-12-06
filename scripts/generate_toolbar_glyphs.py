@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src/toolbar_icons"
 OUTPUT = ROOT / "src/toolbar_glyph_data.h"
 ICONS = ("rect", "circle", "triangle", "diamond", "arrow", "pen",
-         "text", "undo", "redo", "save", "check", "caret")
+         "text", "undo", "redo", "save", "cancel", "check", "caret", "caret_up")
 GRID = 64
 
 

@@ -25,57 +25,106 @@ static void history_test(void) {
 static void layout_test(void) {
     Rect screens[] = {{-800, -200, 0, 600}, {0, 0, 1024, 768}};
     Rect area = {-520, 80, -40, 300};
-    Dock d = editor_dock(area, screens[0], 96, 8, 9);
-    assert(d.cell == 48 && d.cols == 9 && d.bounds.left == -472 &&
-           d.bounds.right == -40 && d.bounds.top == 308);
-    Dock list = editor_popup(d, screens[0], 8, 5);
-    assert(list.bounds.left == -472 && list.bounds.top == 364 && list.cols == 5);
-    d = editor_dock((Rect){-520, 420, -40, 600}, screens[0], 96, 8, 9);
-    assert(d.bounds.top == 364 && d.bounds.bottom == 412);
-    d = editor_dock((Rect){5, 0, 1024, 768}, screens[1], 96, 8, 9);
-    assert(d.bounds.top == 712 && d.bounds.bottom == 760);
-    list = editor_popup(d, screens[1], 8, 6);
-    assert(list.bounds.bottom == 704 && list.bounds.top == 656);
-    d = editor_dock(area, screens[0], 144, 12, 9);
-    assert(d.cell == 72 && d.cols == 9 && d.bounds.top == 312);
-    d = editor_dock((Rect){80, 50, 410, 90}, (Rect){0, 0, 410, 260}, 96, 8, 9);
-    assert(d.cell == 44 && d.cols == 9 && d.bounds.left == 14);
-    d = editor_dock((Rect){80, 10, 410, 40}, (Rect){0, 0, 600, 96}, 96, 8, 9);
-    assert(d.cell == 44 && d.cols == 9 && d.bounds.top == 48);
-    d = editor_dock((Rect){-90, -30, -5, 8}, (Rect){-100, -40, 0, 152}, 96, 8, 9);
-    assert(d.cols == 2 && d.cell == 38 && d.bounds.top == -40);
+    // Shapes, arrow, pen, text, color | undo, redo | save | cancel, confirm.
+    assert(BAR_BUTTONS == 10);
+    // A 40 DIP ordinary row keeps the bar compact; the visual state block inside each
+    // cell is smaller (see editor_win.c) while the whole cell stays clickable.
+    Dock d = editor_dock(area, screens[0], 96, 8, BAR_BUTTONS);
+    assert(d.cell == 40 && d.cols == 10 && d.bounds.left == -440 &&
+           d.bounds.right == -40 && d.bounds.top == 308 && !d.inset);
+    // The shape menu is a vertical list of labelled rows under the shape button.
+    Dock list = editor_menu(d, screens[0], 96, 8, SHAPES);
+    assert(list.cols == 1 && list.cell == 34 && list.inset == 6);
+    assert(list.bounds.left == -440 && list.bounds.top == 356);
+    assert(list.bounds.right - list.bounds.left == 160 && list.bounds.bottom - list.bounds.top == 182);
+    list = editor_menu(d, screens[0], 144, 12, SHAPES);
+    assert(list.cell == 51 && list.inset == 9 && list.bounds.right - list.bounds.left == 240);
+    assert(list.bounds.top == 23 && list.bounds.bottom - list.bounds.top == 273); // Opens above when below is short.
+    Dock grid = editor_popup(d, screens[0], 8, COLORS);
+    assert(grid.bounds.left == -440 && grid.bounds.top == 356 && grid.cols == COLORS && !grid.inset);
+    d = editor_dock((Rect){-520, 420, -40, 600}, screens[0], 96, 8, BAR_BUTTONS);
+    assert(d.bounds.top == 372 && d.bounds.bottom == 412);
+    d = editor_dock((Rect){5, 0, 1024, 768}, screens[1], 96, 8, BAR_BUTTONS);
+    assert(d.bounds.top == 720 && d.bounds.bottom == 760);
+    grid = editor_popup(d, screens[1], 8, COLORS);
+    assert(grid.bounds.bottom == 712 && grid.bounds.top == 672);
+    list = editor_menu(d, screens[1], 96, 8, SHAPES);
+    assert(list.bounds.bottom == 712 && list.bounds.top == 530 && list.bounds.left == 624);
+    d = editor_dock(area, screens[0], 144, 12, BAR_BUTTONS);
+    assert(d.cell == 60 && d.cols == 10 && d.bounds.top == 312);
+    // A 450 DIP wide viewport cannot keep 40 DIP cells and a readable shape menu,
+    // so it falls back to the 36 DIP compact row.
+    d = editor_dock((Rect){80, 50, 450, 90}, (Rect){0, 0, 450, 260}, 96, 8, BAR_BUTTONS);
+    assert(d.cell == 36 && d.cols == 10 && d.bounds.left == 90);
+    d = editor_dock((Rect){80, 10, 410, 40}, (Rect){0, 0, 600, 96}, 96, 8, BAR_BUTTONS);
+    assert(d.cell == 36 && d.cols == 10 && d.bounds.top == 48);
+    // Narrow or short viewports fall back to the 36 DIP compact row, never below it.
+    d = editor_dock((Rect){-90, -30, -5, 8}, (Rect){-100, -40, 0, 152}, 96, 8, BAR_BUTTONS);
+    assert(d.cols == 2 && d.cell == 36 && d.bounds.top == -40);
     assert(d.bounds.right <= 0 && d.bounds.bottom <= 152);
-    assert((9 + d.cols - 1) / d.cols * d.cell == d.bounds.bottom - d.bounds.top);
+    assert((BAR_BUTTONS + d.cols - 1) / d.cols * d.cell == d.bounds.bottom - d.bounds.top);
+    // A short or narrow viewport shrinks the list rows instead of leaving the screen.
+    list = editor_menu(d, (Rect){-100, -40, 0, 152}, 96, 8, SHAPES);
+    assert(list.cell == 34 && list.bounds.bottom - list.bounds.top == 182);
+    assert(list.bounds.right - list.bounds.left == 100 && list.bounds.left == -100 && list.bounds.top == -40);
+    list = editor_menu(d, (Rect){0, 0, 40, 4}, 96, 8, SHAPES);
+    assert(list.cell == 0 && "a viewport shorter than one pixel per row has no menu");
     assert(editor_screen((Rect){-700, -110, 200, -40}, screens, 2) == 0);
     assert(editor_screen((Rect){-700, -110, 200, 620}, screens, 2) == 1);
 
-    // At this anchor, 48 DIP has no vertical room for a popup even though two rows fit on screen.
-    const struct { int width, right, cell, popup_x; } popup_cases[] = {
-        {432, 432, 44, 36},  // Both new popups would overlap the bar.
-        {704, 432, 44, 36},  // The shape popup fits at the right, but the color popup does not.
-        {728, 432, 48, 440}, // Both popups can open to the right.
-        {728, 728, 48, 0},   // Both popups can open to the left (color starts at x=0).
+    // At this anchor the 212 DIP shape list has no vertical room, so it must open beside the bar.
+    const struct { int width, right, cell, menu_x; } menu_cases[] = {
+        {648, 480, 40, 488},  // The full bar leaves room at the right of itself.
+        {640, 620, 40, 52},   // The full bar leaves room at its left.
+        {1000, 1000, 40, 432} // The full bar leaves room at its left.
     };
-    for (size_t i = 0; i < sizeof popup_cases / sizeof *popup_cases; ++i) {
-        Rect screen = {0, 0, popup_cases[i].width, 112};
-        d = editor_dock((Rect){0, 0, popup_cases[i].right, 4}, screen, 96, 8, BAR_BUTTONS);
-        Dock shapes = editor_popup(d, screen, 8, SHAPES);
-        Dock colors = editor_popup(d, screen, 8, COLORS);
-        assert(rect_empty(intersect_rect(d.bounds, shapes.bounds)) && "shape popup covers the toolbar");
-        assert(rect_empty(intersect_rect(d.bounds, colors.bounds)) && "color popup covers the toolbar");
-        assert(d.cell == popup_cases[i].cell && colors.bounds.left == popup_cases[i].popup_x);
+    for (size_t i = 0; i < sizeof menu_cases / sizeof *menu_cases; ++i) {
+        Rect screen = {0, 0, menu_cases[i].width, 240};
+        d = editor_dock((Rect){0, 0, menu_cases[i].right, 4}, screen, 96, 8, BAR_BUTTONS);
+        Dock shapes = editor_menu(d, screen, 96, 8, SHAPES);
+        assert(rect_empty(intersect_rect(d.bounds, shapes.bounds)) && "shape menu covers the toolbar");
+        assert(d.cell == menu_cases[i].cell && shapes.bounds.left == menu_cases[i].menu_x);
+        assert(shapes.bounds.top == d.bounds.top && shapes.cell == 34);
     }
-    // Only the compact shape popup has room to the right; color already overlapped before.
-    Rect short_screen = {0, 0, 660, 104};
-    d = editor_dock((Rect){0, 0, 432, 4}, short_screen, 96, 8, BAR_BUTTONS);
-    list = editor_popup(d, short_screen, 8, SHAPES);
-    assert(rect_empty(intersect_rect(d.bounds, list.bounds)) && "compact shape popup can still open");
-    assert(d.cell == 44 && list.bounds.left == 440);
+    // At 200% a wrapped toolbar leaves space for five shorter (still readable) rows.
+    Rect scaled_screen = {0, 0, 800, 600};
+    d = editor_dock((Rect){300, 50, 800, 200}, scaled_screen, 192, 16, BAR_BUTTONS);
+    list = editor_menu(d, scaled_screen, 192, 16, SHAPES);
+    assert(rect_empty(intersect_rect(d.bounds, list.bounds)) && "200% list must not cover toolbar");
+    assert(list.cell == 54 && list.cell >= 32 && list.cell < 80 &&
+           list.bounds.top >= 0 && list.bounds.bottom <= 600);
+    assert(list.bounds.bottom - list.bounds.top == SHAPES * list.cell + 2 * list.inset);
 
-    // Glyphs scale by DPI, stay centered for both plain and menu buttons, and shrink only for tight cells.
+    // The color grid needs the compact bar to open below on a very short screen.
+    Rect short_screen = {0, 0, 480, 112};
+    d = editor_dock((Rect){0, 0, 480, 4}, short_screen, 96, 8, BAR_BUTTONS);
+    grid = editor_popup(d, short_screen, 8, COLORS);
+    assert(rect_empty(intersect_rect(d.bounds, grid.bounds)) && "compact color popup can still open");
+    assert(d.cell == 40 && grid.bounds.left == 80 && grid.bounds.top == 60);
+    list = editor_menu(d, short_screen, 96, 8, SHAPES);
+    assert(list.cell == 20 && list.bounds.top >= 0 && list.bounds.bottom <= 112 && "tiny screens keep the list visible");
+
+    // Row content: icon matches the toolbar glyph size, label in the middle, check mark at the right.
+    MenuItemLayout row = editor_menu_item((Rect){0, 0, 148, 40}, 96);
+    assert(row.icon.left == 10 && row.icon.top == 11 && row.icon.right == 28 && row.icon.bottom == 29);
+    assert(row.check.left == 122 && row.check.top == 12 && row.check.right == 138 && row.check.bottom == 28);
+    assert(row.text.left == 38 && row.text.right == 116 && row.text.top == 0 && row.text.bottom == 40);
+    GlyphLayout toolbar_icon = editor_glyph_layout((Rect){0, 0, 40, 40}, 96, 0);
+    assert(row.icon.right - row.icon.left == toolbar_icon.icon.right - toolbar_icon.icon.left);
+    row = editor_menu_item((Rect){9, 69, 231, 129}, 144);
+    assert(row.icon.right - row.icon.left == 27 && row.icon.left == 24 && row.icon.top == 85);
+    assert(row.check.right == 216 && row.check.right - row.check.left == 24 && row.text.left == 66);
+    row = editor_menu_item((Rect){0, 0, 30, 20}, 96);
+    assert(row.text.right >= row.text.left && row.icon.bottom <= 20 && row.check.left >= row.icon.right);
+
+    row = editor_menu_item((Rect){0, 0, 3, 40}, 96);
+    assert(row.icon.right <= 3 && row.icon.bottom <= 40 && row.check.right <= 3);
+
+    // Glyphs scale by DPI and keep one size for plain and menu buttons; a menu button
+    // centers the icon plus a side chevron, and only tight cells shrink the glyph.
     const struct { int w, h, dpi, icon, badge; } sizes[] = {
-        {36, 36, 96, 20, 6}, {40, 40, 96, 20, 6}, {64, 64, 144, 30, 9},
-        {88, 88, 192, 40, 12}, {22, 24, 96, 10, 5}, {2, 2, 96, 2, 0}
+        {36, 36, 96, 18, 8}, {40, 40, 96, 18, 8}, {64, 64, 144, 27, 12},
+        {88, 88, 192, 36, 16}, {22, 24, 96, 13, 6}, {2, 2, 96, 2, 0}
     };
     for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
         int w = sizes[i].w, h = sizes[i].h, dpi = sizes[i].dpi;
@@ -84,20 +133,26 @@ static void layout_test(void) {
         GlyphLayout menu = editor_glyph_layout(button, dpi, 1);
         assert(plain.icon.right - plain.icon.left == sizes[i].icon && rect_empty(plain.badge));
         assert(menu.icon.right - menu.icon.left == sizes[i].icon);
-        assert(menu.icon.left == plain.icon.left && menu.icon.top == plain.icon.top &&
-               menu.icon.bottom == plain.icon.bottom);
+        assert(menu.icon.top == plain.icon.top && menu.icon.bottom == plain.icon.bottom);
         assert(menu.icon.top >= 0 && menu.icon.bottom <= h);
         assert(plain.icon.left == (w - sizes[i].icon) / 2 && menu.icon.left >= 0 && menu.icon.right <= w);
         if (sizes[i].badge) {
             assert(menu.badge.right - menu.badge.left == sizes[i].badge);
             assert(menu.badge.bottom - menu.badge.top == sizes[i].badge);
-            assert(menu.icon.right <= menu.badge.left && menu.badge.right <= w);
+            assert(menu.icon.right < menu.badge.left && menu.badge.right <= w);
             assert(menu.badge.top >= 0 && menu.badge.bottom <= h);
-        } else assert(rect_empty(menu.badge));
+            // The chevron sits beside the icon, vertically centered, and the pair is centered.
+            int icon_mid = menu.icon.top + menu.icon.bottom, badge_mid = menu.badge.top + menu.badge.bottom;
+            assert(abs(icon_mid - badge_mid) <= 1);
+            assert(abs(menu.icon.left - (w - menu.badge.right)) <= 1);
+        } else assert(rect_empty(menu.badge) && menu.icon.left == plain.icon.left);
     }
     GlyphLayout offset = editor_glyph_layout((Rect){10, 20, 50, 60}, 96, 1);
-    assert(offset.icon.left == 20 && offset.icon.top == 30);
-    assert(offset.badge.left == 41 && offset.badge.top == 48);
+    assert(offset.icon.left == 16 && offset.icon.top == 31);
+    assert(offset.badge.left == 35 && offset.badge.top == 36);
+    // The chevron shares the glyph's vertical centre, not the row's.
+    assert(offset.badge.top + (offset.badge.bottom - offset.badge.top) / 2 ==
+           offset.icon.top + (offset.icon.bottom - offset.icon.top) / 2);
 }
 
 static void selection_edges_test(void) {

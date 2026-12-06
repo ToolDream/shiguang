@@ -160,20 +160,24 @@ static inline void ui_aa_switch(HDC dc, RECT r, COLORREF bg, BOOL on, BOOL disab
                                 const SettingsPalette *c, int dpi) {
     int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return;
-    int track_h = MulDiv(23, dpi, 96);
-    int track_w = MulDiv(42, dpi, 96);
+    // A 44x28 hit target shows a slimmer 34x17 track; the thumb keeps clear contrast.
+    int track_h = MulDiv(17, dpi, 96);
+    int track_w = MulDiv(34, dpi, 96);
     if (track_w > w) track_w = w;
     if (track_h > h) track_h = h;
     int ox = w - track_w;
     int oy = (h - track_h) / 2;
     BOOL hc = c->high_contrast;
     BOOL enabled_on = on && !disabled;
+    BOOL dark = GetRValue(c->surface) < 128;
+    // OFF keeps a hairline edge so the rail reads in dark mode, and the knob avoids a harsh
+    // pure white there while preserving a clear left/right position difference.
     COLORREF track_fill = enabled_on ? (hc ? c->active : c->accent)
-        : (hc ? c->surface : (disabled ? c->card_edge : c->edge));
+        : (hc ? c->surface : (disabled ? c->card_edge : (dark ? c->card_edge : c->edge)));
     COLORREF track_border = hc ? (disabled ? c->muted : (enabled_on ? c->active : c->ink))
         : (enabled_on ? c->accent : c->edge);
     COLORREF thumb_fill = hc ? (enabled_on ? c->active_ink : (disabled ? c->muted : c->ink))
-        : (disabled ? c->hover : RGB(255, 255, 255));
+        : (disabled ? c->hover : (dark && !enabled_on ? c->ink : RGB(255, 255, 255)));
 
     UiSsaaSurface s;
     if (!ui_ssaa_begin(&s, dc, w, h, bg)) {
@@ -277,7 +281,8 @@ static inline void ui_aa_caption_glyph(HDC dc, RECT r, BOOL close_btn, COLORREF 
     ui_ssaa_present(&s, dc, r.left, r.top);
 }
 
-static inline void ui_aa_nav_icon(HDC dc, int x, int y, int side, BOOL updates_icon,
+// kind: 0 settings sliders, 1 update refresh, 2 transfer (two-way arrows).
+static inline void ui_aa_nav_icon(HDC dc, int x, int y, int side, int kind,
                                   COLORREF bg, COLORREF ink, int dpi) {
     if (side <= 0) return;
     UiSsaaSurface s;
@@ -289,7 +294,18 @@ static inline void ui_aa_nav_icon(HDC dc, int x, int y, int side, BOOL updates_i
     HPEN pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, pw, &lb, 0, NULL);
     HGDIOBJ old_pen = pen ? SelectObject(s.dc, pen) : NULL;
     HGDIOBJ old_brush = SelectObject(s.dc, GetStockObject(DC_BRUSH));
-    if (!updates_icon) {
+    if (kind == 2) {
+        // Two opposing arrows: devices exchange in both directions ("传输").
+        SelectObject(s.dc, GetStockObject(NULL_BRUSH));
+        int top = sw * 5 / 16, bottom = sw * 11 / 16;
+        int l = sw * 3 / 16, r = sw * 13 / 16, head = sw * 2 / 16;
+        MoveToEx(s.dc, l, top, NULL); LineTo(s.dc, r, top);
+        MoveToEx(s.dc, r - head, top - head, NULL); LineTo(s.dc, r, top);
+        LineTo(s.dc, r - head, top + head);
+        MoveToEx(s.dc, r, bottom, NULL); LineTo(s.dc, l, bottom);
+        MoveToEx(s.dc, l + head, bottom - head, NULL); LineTo(s.dc, l, bottom);
+        LineTo(s.dc, l + head, bottom + head);
+    } else if (kind == 0) {
         // Two clean slider lines with hollow circles ("常规").
         int y1 = sw * 5 / 16, y2 = sw * 11 / 16;
         int l = sw * 2 / 16, r = sw * 14 / 16, rad = sw * 2 / 16;

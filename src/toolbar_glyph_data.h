@@ -132,14 +132,31 @@ static const GlyphPoint glyph_save[] = {
     {1216, 1120, PT_BEZIERTO},
     {1216, 1011, PT_LINETO},
 };
+static const GlyphPoint glyph_cancel[] = {
+    {320, 320, PT_MOVETO},
+    {1216, 1216, PT_LINETO},
+    {1216, 320, PT_MOVETO},
+    {320, 1216, PT_LINETO},
+};
 static const GlyphPoint glyph_check[] = {
     {352, 800, PT_MOVETO},
     {640, 1088, PT_LINETO},
     {1203, 480, PT_LINETO},
 };
 static const GlyphPoint glyph_caret_fill[] = {
-    {256, 448, PT_MOVETO},
-    {1280, 448, PT_LINETO},
+    {128, 512, PT_MOVETO},
+    {320, 320, PT_LINETO},
+    {768, 768, PT_LINETO},
+    {1216, 320, PT_LINETO},
+    {1408, 512, PT_LINETO},
     {768, 1152, PT_LINETO | PT_CLOSEFIGURE},
+};
+static const GlyphPoint glyph_caret_up_fill[] = {
+    {128, 1024, PT_MOVETO},
+    {320, 1216, PT_LINETO},
+    {768, 768, PT_LINETO},
+    {1216, 1216, PT_LINETO},
+    {1408, 1024, PT_LINETO},
+    {768, 384, PT_LINETO | PT_CLOSEFIGURE},
 };
 enum { GLYPH_MAX_POINTS = 29 };

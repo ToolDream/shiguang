@@ -5,6 +5,7 @@
 #include "../src/editor_win.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static BOOL fail_blit, fail_dib, fail_preview;
@@ -335,6 +336,8 @@ static void assert_shaded(uint32_t color, uint32_t original) {
 // Exercise the real preview painter with deterministic frozen colors and
 // monitor origins, without reading live desktop pixels.
 static void selection_preview_test(void) {
+    UiPalette saved_colors = ui_colors;
+    ui_colors = ui_palette(FALSE, FALSE);
     assert(open_shade());
     enum { W = 13, H = 14 };
     for (size_t i = 0; i < 2; ++i) {
@@ -359,14 +362,14 @@ static void selection_preview_test(void) {
         selection = drag_rect(W, -2, -W, -H);
         dragging = TRUE;
         assert(draw_preview(target, &full, i) && GdiFlush());
-        assert((pixels[0] & 0xffffffu) == (i ? 0u : 0xffffffu));
-        assert((pixels[6] & 0xffffffu) == (i ? 0xffffffu : 0u));
+        assert(GetPixel(target, 0, 0) == ui_colors.accent);
+        assert(GetPixel(target, 6, 0) == ui_colors.accent);
         assert_shaded(pixels[W * (H - 1)], frozen);
         // A second row/column under the outline is unchanged, not another dash.
         assert((pixels[W + 6] & 0xffffffu) == (frozen & 0xffffffu));
         assert((pixels[5 * W + (i ? W - 2 : 1)] & 0xffffffu) == (frozen & 0xffffffu));
         assert((pixels[5 * W + (i ? 0 : W - 1)] & 0xffffffu) == (frozen & 0xffffffu));
-        assert((pixels[5 * W + (i ? W - 1 : 0)] & 0xffffffu) == (i ? 0xffffffu : 0u));
+        assert(GetPixel(target, i ? W - 1 : 0, 5) == ui_colors.accent);
 
         // Repaint only a dirty subrectangle as the active ROI moves. A pixel
         // leaving the selection is shaded once; a pixel entering it is restored.
@@ -415,6 +418,7 @@ static void selection_preview_test(void) {
         DeleteDC(source);
     }
     canvas_close(&shade);
+    ui_colors = saved_colors;
 }
 
 static void sample_hint(Rect screen) {
@@ -597,15 +601,35 @@ static void verify_export_pixels(const Image *image) {
     GlobalFree(dib);
 }
 
+// Leaf tokens are 0xRRGGBB; UiPalette stores COLORREF. Assert the exact official
+// token each surface comes from instead of a hand-written color.
+#define TOKEN_RGB(token) RGB((token) >> 16 & 255, (token) >> 8 & 255, (token) & 255)
+
 static void theme_test(void) {
     const UiPalette light = ui_palette(FALSE, FALSE), dark = ui_palette(TRUE, FALSE);
     const UiPalette hc_light = ui_palette(FALSE, TRUE), hc_dark = ui_palette(TRUE, TRUE);
-    assert(light.surface == RGB(255, 255, 255) && dark.surface == RGB(28, 33, 43));
-    assert(light.card_edge == RGB(229, 234, 241) && light.edge == RGB(203, 213, 225));
-    assert(dark.sidebar == RGB(21, 25, 33) && dark.card == RGB(36, 43, 56));
-    assert(light.sidebar != light.surface && dark.sidebar != dark.surface);
+    // One official Pine Paper source: the toolbar paints the popover layer, so each
+    // mode's surface is exactly Leaf's popover token; a private palette cannot match.
+    assert(light.surface == TOKEN_RGB(SG_THEME_LIGHT_POPOVER));
+    assert(dark.surface == TOKEN_RGB(SG_THEME_DARK_POPOVER));
     assert(light.surface != dark.surface && light.ink != dark.ink);
-    assert(light.accent == dark.accent && light.active != dark.active);
+    assert(light.card_edge != light.edge && dark.card_edge != dark.edge);
+    assert(light.sidebar != light.surface && dark.sidebar != dark.surface);
+    // Warm paper is the settings window background (its own surface), not the overlay.
+    const SettingsPalette settings_light = ui_settings_palette(FALSE);
+    const SettingsPalette settings_dark = ui_settings_palette(TRUE);
+    assert(settings_light.surface == TOKEN_RGB(SG_THEME_LIGHT_BACKGROUND));
+    assert(settings_dark.surface == TOKEN_RGB(SG_THEME_DARK_BACKGROUND));
+    assert(GetRValue(settings_light.surface) >= GetGValue(settings_light.surface) &&
+        GetGValue(settings_light.surface) >= GetBValue(settings_light.surface) &&
+        GetBValue(settings_light.surface) < GetRValue(settings_light.surface));
+    assert(GetBValue(settings_dark.surface) <= GetGValue(settings_dark.surface));
+    assert(settings_light.surface != settings_dark.surface);
+    assert(GetGValue(light.accent) > GetRValue(light.accent) &&
+        GetGValue(light.accent) > GetBValue(light.accent));
+    assert(GetGValue(dark.accent) > GetRValue(dark.accent) &&
+        GetGValue(dark.accent) > GetBValue(dark.accent));
+    assert(light.accent != dark.accent && light.active != dark.active);
     assert(hc_light.surface == GetSysColor(COLOR_WINDOW) && hc_dark.surface == hc_light.surface);
     assert(hc_dark.ink == GetSysColor(COLOR_WINDOWTEXT) && hc_dark.active == GetSysColor(COLOR_HIGHLIGHT));
     assert(hc_dark.active_ink == GetSysColor(COLOR_HIGHLIGHTTEXT) && hc_dark.accent == hc_light.accent);
@@ -613,7 +637,7 @@ static void theme_test(void) {
     assert(hc_plain.fill == GetSysColor(COLOR_WINDOW) && hc_plain.ink == GetSysColor(COLOR_WINDOWTEXT));
     assert(hc_pressed.fill == GetSysColor(COLOR_HIGHLIGHT) && hc_pressed.ink == GetSysColor(COLOR_HIGHLIGHTTEXT));
     UiFace acc = ui_accent_face(&light, false), acc_p = ui_accent_face(&light, true);
-    assert(acc.fill == light.accent && acc.ink == RGB(255, 255, 255) && acc_p.fill == light.accent_pressed);
+    assert(acc.fill == light.accent && acc.ink == light.accent_ink && acc_p.fill == light.accent_pressed);
     assert(palette[0] == RGB(233, 74, 68) && palette[1] == RGB(28, 113, 208));
 }
 
@@ -676,8 +700,24 @@ static void toolbar_glyph_test(void) {
     ui_colors = ui_palette(FALSE, FALSE);
     HRSRC notice = FindResourceW(instance, MAKEINTRESOURCEW(102), RT_RCDATA);
     assert(notice && SizeofResource(instance, notice) > 1000);
-    // Actual button widths after padding at 100%, 150%, and 200%.
-    const int button_sizes[] = {40, 64, 88};
+    // The whole 40 DIP grid cell is the Win32 hit target and the owner-draw button.
+    {
+        int bar_dpi = (int)GetDpiForWindow(toolbar.window);
+        if (!bar_dpi) bar_dpi = 96;
+        RECT bar, arrow;
+        assert(GetWindowRect(toolbar.window, &bar));
+        assert(GetWindowRect(toolbar.buttons[ACT_ARROW], &arrow));
+        assert(bar_dock.cell == MulDiv(40, bar_dpi, 96));
+        // One DIP of card edge stays outside each button, so the outline survives while the
+        // remaining cell is clickable; the painted block inside is smaller than both.
+        int edge = MulDiv(1, bar_dpi, 96);
+        assert(bar_dock.cell - 2 * edge >= MulDiv(36, bar_dpi, 96));
+        assert(arrow.right - arrow.left == bar_dock.cell - 2 * edge);
+        assert(arrow.bottom - arrow.top == bar_dock.cell - 2 * edge);
+        assert(bar.right - bar.left == bar_dock.cols * bar_dock.cell);
+    }
+    // Actual button sizes at 100%, 150%, and 200%: the cell itself, no inner padding.
+    const int button_sizes[] = {40, 60, 80};
     for (int size = 0; size < (int)ARRAYSIZE(button_sizes); ++size) {
         int side = button_sizes[size], dpi = 96 + size * 48;
         HDC dc = CreateCompatibleDC(NULL);
@@ -692,6 +732,23 @@ static void toolbar_glyph_test(void) {
         if (size == 0) {
             assert(SendMessageW(toolbar.window, WM_DRAWITEM, ACT_ARROW + 1, (LPARAM)&item));
             assert_antialiased_arrow(pixels, side, ui_colors.surface, ui_colors.ink);
+            for (int id = ACT_CANCEL; id <= ACT_COPY; ++id) {
+                item.CtlID = id + 1;
+                assert(SendMessageW(toolbar.window, WM_DRAWITEM, item.CtlID, (LPARAM)&item));
+                COLORREF ink = id == ACT_CANCEL ? ui_colors.danger : ui_colors.confirm;
+                int colored = 0;
+                for (int y = 0; y < side; ++y)
+                    for (int x = 0; x < side; ++x)
+                        if (GetPixel(dc, x, y) == ink) ++colored;
+                assert(colored > 0 && GetPixel(dc, 3, side / 2) == ui_colors.surface);
+            }
+            // Focus is a 1 DIP AA ring hugging the state block, not a dotted outer rectangle.
+            item.itemState = ODS_FOCUS;
+            assert(FillRect(dc, &item.rcItem, GetStockObject(WHITE_BRUSH)));
+            assert(SendMessageW(toolbar.window, WM_DRAWITEM, ACT_ARROW + 1, (LPARAM)&item));
+            assert(GetPixel(dc, 5, side / 2) == ui_colors.focus);
+            assert(GetPixel(dc, 7, side / 2) == ui_colors.surface);
+            item.itemState = 0;
         }
         assert(FillRect(dc, &item.rcItem, GetStockObject(WHITE_BRUSH)));
         glyph_pen_calls = glyph_blits = glyph_paths = 0;
@@ -1044,6 +1101,65 @@ static void narrow_edit_test(void) {
     assert(phase == IDLE && !escape_registered && !history.used);
 }
 
+// Exercise the real owner-draw dispatch without depending on the current mouse position.
+static Canvas render_panel_button(Panel *panel, HWND button) {
+    RECT r;
+    assert(GetClientRect(button, &r));
+    Canvas canvas = {0};
+    assert(canvas_open(&canvas, &(Image){r.right, r.bottom, NULL}));
+    DRAWITEMSTRUCT item = {.CtlType = ODT_BUTTON, .CtlID = (UINT)GetDlgCtrlID(button),
+                           .rcItem = r, .hDC = canvas.dc};
+    assert(SendMessageW(panel->window, WM_DRAWITEM, item.CtlID, (LPARAM)&item) && GdiFlush());
+    return canvas;
+}
+
+static int has_menu_ink(Canvas *image, Rect region) {
+    for (int y = region.top; y < region.bottom; ++y)
+        for (int x = region.left; x < region.right; ++x)
+            if (GetRValue(GetPixel(image->dc, x, y)) < 128) return 1;
+    return 0;
+}
+
+static void shape_menu_test(void) {
+    UiPalette saved = ui_colors;
+    ui_colors = ui_palette(FALSE, FALSE);
+    HWND trigger = toolbar.buttons[ACT_SHAPES];
+    Canvas closed = render_panel_button(&toolbar, trigger);
+    SendMessageW(trigger, BM_CLICK, 0, 0);
+    assert(popup.window && IsWindowVisible(popup.window) && toolbar.shapes_open);
+    Canvas open = render_panel_button(&toolbar, trigger);
+    Rect button = {0, 0, open.image.width, open.image.height};
+    Rect badge = editor_glyph_layout(button, GetDpiForWindow(toolbar.window), TRUE).badge;
+    BOOL changed = FALSE;
+    for (int y = badge.top; y < badge.bottom; ++y)
+        for (int x = badge.left; x < badge.right; ++x)
+            if (GetPixel(open.dc, x, y) != GetPixel(closed.dc, x, y)) changed = TRUE;
+    assert(changed);
+    canvas_close(&closed);
+    canvas_close(&open);
+
+    const WCHAR *names[] = {L"矩形", L"圆形", L"椭圆", L"三角形", L"菱形"};
+    RECT previous = {0};
+    for (int i = 0; i < SHAPES; ++i) {
+        HWND child = popup.buttons[i];
+        WCHAR name[16];
+        RECT bounds;
+        assert(GetWindowTextW(child, name, ARRAYSIZE(name)) && !wcscmp(name, names[i]));
+        assert(GetWindowRect(child, &bounds));
+        if (i) assert(previous.left == bounds.left && previous.bottom <= bounds.top);
+        previous = bounds;
+        Canvas row = render_panel_button(&popup, child);
+        MenuItemLayout regions = editor_menu_item((Rect){0, 0, row.image.width, row.image.height},
+                                                  GetDpiForWindow(popup.window));
+        assert(has_menu_ink(&row, regions.icon) && has_menu_ink(&row, regions.text));
+        assert(has_menu_ink(&row, regions.check) == (i == (int)shape));
+        canvas_close(&row);
+    }
+    SendMessageW(popup.buttons[ELLIPSE], BM_CLICK, 0, 0);
+    assert(!popup.window && !toolbar.shapes_open && tool == ELLIPSE && shape == ELLIPSE);
+    ui_colors = saved;
+}
+
 static void edit_test(void) {
     theme_test();
     render_test();
@@ -1056,6 +1172,10 @@ static void edit_test(void) {
     release_into_editor();
     assert(recent.bgra == old && !copies);
     toolbar_glyph_test();
+    shape_menu_test();
+    SendMessageW(toolbar.buttons[ACT_CANCEL], BM_CLICK, 0, 0);
+    assert(phase == IDLE && !copies && recent.bgra == old);
+    release_into_editor();
     Rect screen = frames[0].bounds;
     HDC probe = CreateCompatibleDC(NULL);
     void *bits;
@@ -1066,14 +1186,16 @@ static void edit_test(void) {
     RECT dirty = {0, 0, 12, 12};
     int x = selection.left - screen.left, y = selection.top - screen.top;
     assert(IntersectClipRect(probe, 0, 0, 12, 12) != ERROR && draw_preview(probe, &dirty, 0));
-    assert(GetPixel(probe, x, y) == RGB(255, 255, 255) && GetPixel(probe, x + 6, y) == RGB(0, 0, 0));
+    if (!ui_colors.high_contrast)
+        assert(GetPixel(probe, x, y) == ui_colors.accent && GetPixel(probe, x + 6, y) == ui_colors.accent);
     assert(GetPixel(probe, x + 6, y + 1) == GetPixel(surfaces[0].dc, x + 6, y + 1));
     COLORREF outside = GetPixel(probe, x - 1, y + 1);
     COLORREF original = GetPixel(surfaces[0].dc, x - 1, y + 1);
     assert_shaded(outside, original);
     paint_grips(probe, screen);
-    assert(GetPixel(probe, x, y) == RGB(255, 255, 255));
-    assert(GetPixel(probe, x + 3, y) == ui_colors.accent);
+    assert(GetPixel(probe, x, y) == (ui_colors.high_contrast ? ui_colors.surface : RGB(255, 255, 255)));
+    COLORREF ring = ui_colors.high_contrast ? ui_colors.ink : ui_colors.accent;
+    assert(GetPixel(probe, x + 3, y) == ring && GetPixel(probe, x + 4, y + 4) == ring);
     assert(!memcmp(canvas.image.bgra, base.bgra, image_bytes(base.width, base.height)));
     SelectObject(probe, prev);
     DeleteObject(dib);
@@ -1112,7 +1234,7 @@ static void edit_test(void) {
     assert(phase == EDITING && history.used == 1 && recent.bgra == old);
     copy_succeeds = FALSE;
     expected_copy = &frozen_render;
-    editor_action(ACT_COPY);
+    SendMessageW(toolbar.buttons[ACT_COPY], BM_CLICK, 0, 0);
     assert(phase == EDITING && history.used == 1 && copies == 1 && recent.bgra == old);
     assert(shared_snapshots == 0);
     copy_succeeds = TRUE;
@@ -1220,9 +1342,26 @@ static COLORREF sample_rendered_pixel(HWND control, int x, int y) {
     return actual;
 }
 
-static void assert_rendered_pixel(HWND control, int x, int y, COLORREF expected) {
-    assert(sample_rendered_pixel(control, x, y) == expected);
+#define SG_STR2(x) #x
+#define SG_STR(x) SG_STR2(x)
+
+// Keep failures diagnosable: log the call site, control identity, coordinates and both colours.
+static void assert_rendered_pixel_logged(const char *site, HWND control, int x, int y,
+                                         COLORREF expected) {
+    COLORREF actual = sample_rendered_pixel(control, x, y);
+    if (actual == expected) return;
+    wchar_t cls[64] = {0};
+    GetClassNameW(control, cls, ARRAYSIZE(cls));
+    fprintf(stderr,
+            "%s: hwnd=%p class=%ls id=%d at (%d,%d) expected #%02X%02X%02X actual #%02X%02X%02X\n",
+            site, (void *)control, cls, (int)GetDlgCtrlID(control), x, y,
+            GetRValue(expected), GetGValue(expected), GetBValue(expected),
+            GetRValue(actual), GetGValue(actual), GetBValue(actual));
+    fflush(stderr);
+    assert(!"rendered pixel mismatch");
 }
+
+#define assert_rendered_pixel(control, x, y, expected)     assert_rendered_pixel_logged(__FILE__ ":" SG_STR(__LINE__), (control), (x), (y), (expected))
 
 static void settings_nested_style_test(void) {
     const WNDCLASSW cls = {.lpfnWndProc = DefWindowProcW, .hInstance = instance,
@@ -1311,8 +1450,44 @@ static void settings_nested_style_test(void) {
     assert((DWORD_PTR)GetPropW(startup, settings_face_key) == SETTINGS_SWITCH);
     assert((uintptr_t)GetPropW(sidebar, settings_bg_key) == BG_SIDEBAR);
     assert((uintptr_t)GetPropW(general_card, settings_bg_key) == BG_CARD);
+    // Paint probe: the window erase path and the card/sidebar faces only ever produce palette
+    // colours, so a screenshot band with a foreign colour cannot come from this drawing.
+    {
+        HDC probe = CreateCompatibleDC(NULL);
+        RECT whole;
+        assert(probe && GetClientRect(window, &whole));
+        BITMAPINFO pinfo = bitmap_info(whole.right, whole.bottom);
+        void *pbits = NULL;
+        HBITMAP pdib = CreateDIBSection(probe, &pinfo, DIB_RGB_COLORS, &pbits, NULL, 0);
+        assert(pdib);
+        HGDIOBJ pp = SelectObject(probe, pdib);
+        assert(SendMessageW(window, WM_ERASEBKGND, (WPARAM)probe, 0));
+        const int pts[][2] = {{MulDiv(84, dpi, 96), MulDiv(22, dpi, 96)},
+                              {MulDiv(300, dpi, 96), MulDiv(250, dpi, 96)},
+                              {MulDiv(60, dpi, 96), MulDiv(350, dpi, 96)},
+                              {MulDiv(300, dpi, 96), MulDiv(99, dpi, 96)}};
+        for (size_t i = 0; i < ARRAYSIZE(pts); ++i) {
+            COLORREF erased = GetPixel(probe, min(pts[i][0], whole.right - 1),
+                                       min(pts[i][1], whole.bottom - 1));
+            assert(erased == settings_colors.surface);
+        }
+        SelectObject(probe, pp);
+        DeleteObject(pdib);
+        DeleteDC(probe);
+    }
+    assert_rendered_pixel(sidebar, MulDiv(60, dpi, 96), MulDiv(200, dpi, 96), settings_colors.sidebar);
+    assert_rendered_pixel(general_card, MulDiv(100, dpi, 96), MulDiv(60, dpi, 96), settings_colors.card);
     assert(SetWindowTextW(change, L"取消录入"));
     assert_rendered_pixel(change, MulDiv(6, dpi, 96), MulDiv(6, dpi, 96), settings_colors.surface);
+    // A 34 DIP hit row paints a tighter face: the top band stays the card surface while
+    // the middle keeps the button surface, so the row reads lighter without losing clicks.
+    {
+        RECT cb;
+        assert(GetClientRect(change, &cb));
+        assert_rendered_pixel(change, (cb.left + cb.right) / 2, 1, settings_colors.card);
+        assert_rendered_pixel(change, MulDiv(6, dpi, 96), (cb.top + cb.bottom) / 2,
+                              settings_colors.surface);
+    }
 
     // Unified title bar hit-testing: brand & blank areas drag (HTCAPTION), buttons & body controls do not.
     RECT title_r, min_r, close_r, nav_r;
@@ -1333,8 +1508,17 @@ static void settings_nested_style_test(void) {
     assert(SendMessageW(window, WM_NCHITTEST, 0,
         MAKELPARAM((nav_r.left + nav_r.right) / 2, (nav_r.top + nav_r.bottom) / 2)) == HTCLIENT);
 
-    // Active nav item renders its left accent indicator bar and active fill.
-    assert_rendered_pixel(nav_general, 1, MulDiv(18, dpi, 96), settings_colors.accent);
+    // The selected band fills the row from its left edge; the accent bar itself is inset 3 DIP
+    // (x = 3..6) so it clears the focus ring, and the 3 DIP band above stays the sidebar colour.
+    assert_rendered_pixel(nav_general, 1, MulDiv(18, dpi, 96), settings_colors.active);
+    assert_rendered_pixel(nav_general, MulDiv(4, dpi, 96), MulDiv(18, dpi, 96), settings_colors.accent);
+    // The 36 DIP nav row keeps its hit area but paints a 30 DIP band, narrower indicator.
+    {
+        RECT nb;
+        assert(GetClientRect(nav_general, &nb));
+        assert(nb.bottom - nb.top == MulDiv(36, dpi, 96));
+        assert_rendered_pixel(nav_general, (nb.left + nb.right) / 2, 1, settings_colors.sidebar);
+    }
     // Caption buttons: transparent at rest; hover and pressed preserve rounded pill corners
     // (glyph SSAA blit must stay centered and never overwrite corners or HC border).
     {
@@ -1485,6 +1669,30 @@ static void settings_nested_style_test(void) {
         DeleteDC(probe);
     }
     assert_rendered_pixel(auto_dl, MulDiv(44, dpi, 96) - MulDiv(28, dpi, 96), MulDiv(14, dpi, 96), settings_colors.accent);
+    // OFF in dark mode: the rail keeps its hairline fill and the knob is softened. Geometry at
+    // 96 DPI: 44 DIP control, 34x17 track right-aligned (ox=10), 3 DIP pad, 11 DIP knob at x=13..24.
+    // Sample the knob centre (19) and an interior rail pixel with no thumb (36).
+    {
+        const SettingsPalette saved_switch = settings_colors;
+        settings_colors = settings_palette(TRUE, FALSE);
+        SendMessageW(auto_dl, BM_SETCHECK, BST_UNCHECKED, 0);
+        RECT sb;
+        assert(GetClientRect(auto_dl, &sb));
+        int mid_y = (sb.top + sb.bottom) / 2;
+        assert_rendered_pixel(auto_dl, MulDiv(8, dpi, 96), mid_y, settings_colors.card);
+        assert_rendered_pixel(auto_dl, MulDiv(36, dpi, 96), mid_y, settings_colors.card_edge);
+        assert_rendered_pixel(auto_dl, MulDiv(19, dpi, 96), mid_y, settings_colors.ink);
+        settings_colors = saved_switch;
+    }
+    SendMessageW(auto_dl, BM_SETCHECK, BST_CHECKED, 0);
+    // The switch keeps its 44x28 click target but paints a slimmer 34x17 track.
+    {
+        RECT sb;
+        assert(GetClientRect(auto_dl, &sb));
+        assert(sb.right - sb.left == MulDiv(44, dpi, 96) && sb.bottom - sb.top == MulDiv(28, dpi, 96));
+        assert_rendered_pixel(auto_dl, MulDiv(8, dpi, 96), (sb.top + sb.bottom) / 2, settings_colors.card);
+        assert_rendered_pixel(auto_dl, MulDiv(12, dpi, 96), (sb.top + sb.bottom) / 2, settings_colors.accent);
+    }
     assert_rendered_pixel(banner, MulDiv(10, dpi, 96), MulDiv(10, dpi, 96), settings_colors.banner);
     assert_rendered_pixel(restart, MulDiv(10, dpi, 96), MulDiv(10, dpi, 96), settings_colors.accent);
 
@@ -1494,13 +1702,17 @@ static void settings_nested_style_test(void) {
     SetFocus(nav_general);
     assert(GetFocus() == nav_general);
     assert(!(SendMessageW(nav_general, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS));
-    // Focus ring must draw on the 1px inset border without filling the idle tab as selected.
+    // Focus ring hugs the painted 30 DIP nav band (1 px inside it), not the 36 DIP click row,
+    // and never fills the idle tab as selected.
     // Do not move the user's cursor: unselected nav paints hover if the live cursor happens to
     // rest over it (desktop_win.c: hot && !hc ? c->hover : bg), never the selected active fill.
     // Selected nav in non-HC ignores hover and only leaves active when BST_PUSHED is set.
     RECT nav_rect;
     assert(GetClientRect(nav_general, &nav_rect));
-    assert_rendered_pixel(nav_general, (nav_rect.left + nav_rect.right) / 2, 1, settings_colors.focus);
+    int nav_band_top = (nav_rect.bottom - nav_rect.top - MulDiv(30, dpi, 96)) / 2;
+    assert(nav_band_top > 0);
+    assert_rendered_pixel(nav_general, (nav_rect.left + nav_rect.right) / 2, nav_band_top + 1,
+                          settings_colors.focus);
     assert(settings_colors.sidebar != settings_colors.active &&
            settings_colors.hover != settings_colors.active);
     COLORREF general_fill = sample_rendered_pixel(nav_general, MulDiv(6, dpi, 96), MulDiv(6, dpi, 96));

@@ -448,6 +448,84 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-linux:
+    name: Linux x86_64 测试与打包
+    if: github.event.deleted != true && !(github.ref_type == 'tag' && startsWith(github.ref_name, 'dev-'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      manifest: ${{ steps.pack.outputs.manifest }}
+    env:
+      LEAF_DIR: leaf
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: SatoriTours/Leaf
+          ref: dda15b4de1a082fdeecf6ea3d120ed0d130b5613
+          path: leaf
+          persist-credentials: false
+
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.2.6'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 仅缓存 Ubuntu 依赖包
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/shiguang-apt/*.deb
+          key: ubuntu-24.04-x64-apt-${{ hashFiles('.github/workflows/build.yml') }}
+
+      - name: 准备 GTK 4.14 与 Wayland 开发环境
+        run: |
+          mkdir -p "$HOME/.cache/shiguang-apt/partial"
+          sudo apt-get update
+          sudo apt-get -o "Dir::Cache::archives=$HOME/.cache/shiguang-apt" install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libwayland-dev libwayland-bin libssl-dev zstd xxd
+          pkg-config --modversion gtk4 wayland-client
+
+      - name: 无桌面截图、复制与离线发布回归
+        run: |
+          [[ $(nim --version) == "Nim Compiler Version 2.2.6 "* ]]
+          bash scripts/build_linux.sh --test
+          python3 -B tests/update_rolling_test.py
+          python3 -B tests/linux_assets_test.py
+          nim c --out:build/update_release_client tests/update_release_client_test.nim
+          bash tests/update_release_test.sh "$PWD/build/update_release_client"
+
+      - name: 构建并核验三种 Linux 包
+        id: pack
+        run: |
+          bash scripts/build_linux.sh
+          python3 -B scripts/package_linux.py
+          cd dist/linux
+          sha256sum -c linux.sha256
+          echo "manifest=$(sha256sum linux.sha256 | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          sudo apt-get install --simulate ./*.deb
+
+      - name: 在独立 Arch 中用 pacman 安装并检查运行库
+        run: |
+          docker run --rm -v "$PWD/dist/linux:/dist:ro" archlinux:latest \
+            bash -ec 'pacman -Syu --noconfirm
+              pacman -Qip /dist/*.pkg.tar.zst
+              pacman -U --noconfirm /dist/*.pkg.tar.zst
+              test -x /usr/bin/shiguang
+              ldd -r /usr/bin/shiguang >/tmp/libs 2>&1
+              cat /tmp/libs
+              if grep -E "not found|undefined symbol" /tmp/libs; then exit 1; fi'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shiguang-linux-x86_64
+          path: dist/linux/*
+          if-no-files-found: error
+          retention-days: 14
+
   build-apple:
     name: Apple 未签名 Release 构建与单测
     if: github.event.deleted != true && !(github.ref_type == 'tag' && startsWith(github.ref_name, 'dev-'))
@@ -481,7 +559,9 @@ jobs:
 
   publish-dev:
     name: 更新唯一开发版预发布（dev-latest）
-    needs: [build, build-apple]
+    needs: [build, build-linux, build-apple]
+    env:
+      LINUX_MANIFEST_SHA256: ${{ needs.build-linux.outputs.manifest }}
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.deleted != true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -504,8 +584,11 @@ jobs:
           name: shiguang-windows-x64
           path: dist
 
-      - name: 离线验证滚动发布状态机
-        run: python3 -B tests/update_rolling_test.py
+      - name: 取回本次 Linux 构件
+        uses: actions/download-artifact@v4
+        with:
+          name: shiguang-linux-x86_64
+          path: dist/linux
 
       - name: 校验并发布开发版
         env:
@@ -519,7 +602,9 @@ jobs:
 
   publish-release:
     name: 发布正式版本
-    needs: [build, build-apple]
+    needs: [build, build-linux, build-apple]
+    env:
+      LINUX_MANIFEST_SHA256: ${{ needs.build-linux.outputs.manifest }}
     if: github.event_name == 'push' && github.event.deleted != true && github.ref_type == 'tag' && !startsWith(github.ref_name, 'dev-')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -540,6 +625,12 @@ jobs:
         with:
           name: shiguang-windows-x64
           path: dist
+
+      - name: 取回本次 Linux 构件
+        uses: actions/download-artifact@v4
+        with:
+          name: shiguang-linux-x86_64
+          path: dist/linux
 
       - name: 校验并发布正式版本
         env:

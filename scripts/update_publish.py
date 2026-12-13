@@ -1,4 +1,4 @@
-"""Publish only verified, signed distribution ZIPs. No credentials beyond gh's existing token."""
+"""Publish only verified Windows and Linux assets. No credentials beyond gh's existing token."""
 import argparse
 from pathlib import Path
 import os
@@ -11,7 +11,8 @@ from zipfile import ZipFile
 
 from update_release import DEV_TAG, FIXED, NOTE, REPO, SHA, ZIP_LIMIT, EMBEDDED
 from update_release import digest, inspect, record, require, verify_final
-from update_rolling import BACKUP, STAGED, publish
+from update_rolling import BACKUP, STAGED, linux, publish
+from linux_assets import LINUX, attach, check_dist
 
 PREFIX = f"repos/{REPO}"
 OWNER = "<!-- shiguang-rolling-release/1 -->"
@@ -19,6 +20,8 @@ PENDING = "<!-- shiguang-pending-v2 "
 RETIRED = "<!-- shiguang-retired-v2 "
 LEGACY = "<!-- shiguang-ci-release "
 RETIRED_LEGACY = "<!-- shiguang-retired-legacy "
+LINUX_PENDING = "<!-- shiguang-linux-pending-v1 "
+LINUX_RETIRED = "<!-- shiguang-linux-retired-v1 "
 
 
 def gh(*args, data=None, stream=None):
@@ -80,6 +83,30 @@ def marker(body, prefix):
     return items[0] if items else None
 
 
+def linux_records(body, public, current, pending=None, retired=None):
+    for build, prefix in [(current, LINUX), (pending, LINUX_PENDING), (retired, LINUX_RETIRED)]:
+        raw = marker(body, prefix)
+        if raw:
+            attach(build, LINUX + raw[len(prefix):], public)
+    if linux(current):
+        # JSON object order may differ between the original build and the signed record.
+        lines = body.splitlines()
+        expected = checksums(current)
+        block = lines[-len(expected):]
+        require(lines.count("SHA-256") == 1 and block[:3] == expected[:3] and
+                block[-1:] == expected[-1:] and sorted(block[3:-1]) == sorted(expected[3:-1]),
+                "visible SHA-256 list differs from signed release")
+
+
+def checksums(build):
+    files = {FIXED: build["digest"], **linux(build)}
+    return ["", "SHA-256", "```", *(f"{sha}  {name}" for name, sha in files.items()), "```"]
+
+
+def starter(asset):
+    return asset["state"] == "starter" and asset["size"] == 0
+
+
 def download(asset, path):
     size = asset["size"]
     require(asset["state"] == "uploaded" and 0 < size <= ZIP_LIMIT and
@@ -94,15 +121,21 @@ def download(asset, path):
 
 
 def read_assets(rid):
-    results = api(f"releases/{rid}/assets?per_page=8")
-    require(len(results) < 8 and len({a["name"] for a in results}) == len(results),
+    return index_assets(api(f"releases/{rid}/assets?per_page=16"))
+
+
+def index_assets(results):
+    require(isinstance(results, list) and len(results) < 16 and
+            len({a["name"] for a in results}) == len(results) and
+            all(isinstance(a["id"], int) and a["id"] > 0 for a in results) and
+            len({a["id"] for a in results}) == len(results),
             "unexpected release asset set")
     return {a["name"]: a for a in results}
 
 
-def upload_asset(item, path):
+def upload_asset(item, path, packages):
     rid = item["id"]
-    require(isinstance(rid, int) and rid > 0 and path.name in (FIXED, STAGED),
+    require(isinstance(rid, int) and rid > 0 and path.name in {FIXED, STAGED, *packages},
             "invalid asset upload target")
     # Use the known numeric Release ID, including when it is still a draft or
     # the legacy tag is about to change. Never discover it by download alias.
@@ -168,7 +201,8 @@ class Rolling:
             require(body.splitlines() and body.splitlines()[0].startswith(LEGACY),
                     "will not adopt an unknown legacy release")
             self.current = legacy_record(marker(body, LEGACY), self.item["tag_name"])
-            self.legacy_body = "\n".join(line for line in body.splitlines() if not line.startswith(PENDING))
+            self.legacy_body = "\n".join(line for line in body.splitlines()
+                                         if not line.startswith((PENDING, LINUX_PENDING)))
             pending = marker(body, PENDING)
             if pending:
                 self.pending = record(public, NOTE + pending[len(PENDING):], DEV_TAG)
@@ -187,15 +221,21 @@ class Rolling:
                 self.retired = legacy_record(LEGACY + legacy[len(RETIRED_LEGACY):])
         require(self.current or self.pending, "rolling release has no ownership record")
         require(not self.current or not self.item["draft"], "committed rolling release is draft")
+        linux_records(body, public, self.current, self.pending, self.retired)
+        packages = {**linux(self.current), **linux(self.pending), **linux(self.retired)}
         for name, asset in read_assets(self.item["id"]).items():
-            require(name in (STAGED, BACKUP, FIXED), "unknown development asset")
-            if (name == STAGED and self.pending and asset["state"] == "starter" and asset["size"] == 0):
+            require(name in {STAGED, BACKUP, FIXED, *packages}, "unknown development asset")
+            if self.pending and name in {STAGED, *linux(self.pending)} and starter(asset):
                 # GitHub may leave an empty upload placeholder on an interrupted upload.
                 # Retry will remove it only after validating signed transaction ownership.
                 self.meta[name] = asset
+                self.assets[name] = None
                 continue
             self.meta[name] = asset
             self.assets[name] = download(asset, self.work / name)
+            if name in packages:
+                require(self.assets[name] == packages[name], "development Linux asset hash mismatch")
+                continue
             # Never authorize a state transition using merely advertised asset metadata.
             candidates = [p for p in (self.current, self.pending, self.retired) if p and
                           p["digest"] == self.assets[name]]
@@ -216,6 +256,8 @@ class Rolling:
         if current and current.get("legacy"):
             require(self.item and pending, "missing migration transaction")
             body = self.legacy_body + "\n" + PENDING + pending["note"][len(NOTE):]
+            if linux(pending):
+                body += "\n" + LINUX_PENDING + pending["linux_note"][len(LINUX):]
             fields = {"body": body}
             expected_tag = current["tag"]
         else:
@@ -226,9 +268,12 @@ class Rolling:
                         lines.append(RETIRED_LEGACY + r["note"][len(LEGACY):])
                     else:
                         lines.append(prefix + r["note"][len(NOTE):])
+            for r, prefix in [(current, LINUX), (pending, LINUX_PENDING), (retired, LINUX_RETIRED)]:
+                if linux(r):
+                    lines.append(prefix + r["linux_note"][len(LINUX):])
             shown = current or pending
-            lines += ["", "拾光滚动开发版（Windows x64）", f"- 源提交：{shown['commit']}",
-                      f"- 构建运行：{os.environ['RUN_URL']}", f"- 固定下载资产：{FIXED}"]
+            lines += ["", "拾光滚动开发版", f"- 源提交：{shown['commit']}",
+                      f"- 构建运行：{os.environ['RUN_URL']}", *checksums(shown)]
             fields = dict(body="\n".join(lines), name="拾光开发版", prerelease=True)
             expected_tag = DEV_TAG
             if not self.item:
@@ -250,6 +295,30 @@ class Rolling:
         self.item = item
         self.current, self.pending, self.retired = current, pending, retired
 
+    def asset_snapshot(self, added=None):
+        assets = read_assets(self.item["id"])
+        expected = set(self.meta)
+        if added:
+            expected.add(added)
+        require(set(assets) == expected, "rolling asset set changed")
+        for name, prior in self.meta.items():
+            live = assets[name]
+            require(all(live[k] == prior[k] for k in ("id", "size", "state")) and
+                    live.get("digest") in (None, "", "sha256:" + (self.assets[name] or "")),
+                    "rolling asset identity or state changed")
+        return assets
+
+    def verify_assets(self):
+        # A valid upload response alone does not authorize a subsequent public switch.
+        for name, asset in self.asset_snapshot().items():
+            require(download(asset, self.work / "readback") == self.assets[name],
+                    "rolling asset bytes changed")
+        item = api(f"releases/{self.item['id']}")
+        require(all(item[k] == self.item[k] for k in ("id", "tag_name", "draft", "prerelease", "body")),
+                "rolling release changed during publication")
+        self.asset_snapshot()  # Detect additions and replacements during the downloads.
+        return item
+
     def upload(self, name, release):
         # Clear only a known blank GitHub upload placeholder for this signed pending name.
         if name in self.meta:
@@ -257,8 +326,8 @@ class Rolling:
             self.delete(name)
         path = self.work / name
         shutil.copyfile(release["path"], path)
-        upload_asset(self.item, path)
-        asset = read_assets(self.item["id"])[name]
+        upload_asset(self.item, path, linux(self.pending))
+        asset = self.asset_snapshot(added=name)[name]
         require(download(asset, self.work / "uploaded.zip") == release["digest"],
                 "staged upload failed digest readback")
         self.meta[name], self.assets[name] = asset, release["digest"]
@@ -278,10 +347,10 @@ class Rolling:
         self.assets.pop(name, None)
 
     def confirm_current(self):
-        final = api(f"releases/{self.item['id']}")
-        require(final["id"] == self.item["id"] and final["tag_name"] == DEV_TAG and
-                final["prerelease"] and not final["draft"] and
-                marker(final["body"], NOTE) == self.current["note"], "live rolling release readback failed")
+        final = self.verify_assets()
+        require(final["tag_name"] == DEV_TAG and final["prerelease"] and not final["draft"] and
+                marker(final["body"], NOTE) == self.current["note"],
+                "live rolling release readback failed")
         ref = tag_ref(DEV_TAG)
         require(ref and ref["type"] == "commit" and ref["sha"] == self.current["commit"],
                 "live rolling tag readback failed")
@@ -289,9 +358,6 @@ class Rolling:
             legacy = tag_ref(self.retired["tag"])
             require(legacy and legacy["type"] == "commit" and legacy["sha"] == self.retired["commit"],
                     "legacy Git tag was not preserved; keeping the backup")
-        fixed = read_assets(final["id"])[FIXED]
-        require(download(fixed, self.work / "committed.zip") == self.current["digest"],
-                "live fixed asset readback failed; keeping backup")
 
     def move_ref(self, commit):
         live = tag_ref(DEV_TAG)
@@ -318,7 +384,9 @@ def verify_formal_ref(a):
 def formal(a, new, work):
     verify_formal_ref(a)
     item = releases(a.version)
-    uploaded = None
+    assets = {}
+    placeholders = []
+    windows = new
     if item:
         require(not item["prerelease"], "formal release has prerelease flag")
         notes = item["body"] or ""
@@ -336,43 +404,76 @@ def formal(a, new, work):
             print("historical immutable release verified (not automatically installable)")
             return
         prior = record(a.public, signed, a.version)
+        linux_records(notes, a.public, prior)
         ref_line = f"<!-- shiguang-formal-ref {a.ref_object} -->"
         require(prior["commit"] == a.commit and prior["order"] == new["order"] and
-                ref_line in notes.splitlines() and set(assets) <= {FIXED},
+                ref_line in notes.splitlines() and set(assets) <= {FIXED, *linux(prior)} and
+                (not linux(prior) or linux(prior) == linux(new)),
                 "existing formal release identity differs; no writes")
-        if FIXED in assets and item["draft"] and assets[FIXED]["state"] == "starter" and assets[FIXED]["size"] == 0:
-            api(f"releases/assets/{assets[FIXED]['id']}", "DELETE")
-            del assets[FIXED]
-        if FIXED in assets:
-            uploaded = work / "existing.zip"
-            require(download(assets[FIXED], uploaded) == prior["digest"], "immutable asset differs")
-            verify_final(uploaded, a.public, signed, a.version)
-            require(payload_matches(uploaded, a.raw), "immutable payload differs; no writes")
-            if not item["draft"]:
-                print("formal release verified (no writes)")
-                return
-        else:
-            require(item["draft"], "published formal release is missing its asset")
-    notes = ("<!-- shiguang-formal-ref " + a.ref_object + " -->\n" +
-             new["note"] + f"\n\n拾光截图 {a.version}（Windows x64）\n- 源提交：{a.commit}\n" +
-             f"- 构建运行：{os.environ['RUN_URL']}")
+        for name, asset in assets.items():
+            if item["draft"] and starter(asset):
+                placeholders.append(name)
+                continue
+            if name == FIXED:
+                uploaded = work / "existing.zip"
+                require(download(asset, uploaded) == prior["digest"], "immutable asset differs")
+                verify_final(uploaded, a.public, signed, a.version)
+                require(payload_matches(uploaded, a.raw), "immutable payload differs; no writes")
+                windows = prior
+            else:
+                require(download(asset, work / name) == linux(prior)[name],
+                        "immutable Linux package differs; no writes")
+        if not item["draft"]:
+            require(set(assets) == {FIXED, *linux(prior)}, "published formal release is missing assets")
+            print("formal release verified (no writes)")
+            return
+
+    notes = "\n".join([f"<!-- shiguang-formal-ref {a.ref_object} -->", windows["note"],
+                       new["linux_note"], "", f"拾光截图 {a.version}", f"- 源提交：{a.commit}",
+                       f"- 构建运行：{os.environ['RUN_URL']}",
+                       *checksums(dict(windows, linux=linux(new)))])
     if not item:
         item = api("releases", "POST", dict(tag_name=a.version, name=f"拾光截图 {a.version}",
                    body=notes, prerelease=False, draft=True, target_commitish=a.commit))
-    if not uploaded:
-        # A draft without an uploaded asset may be resealed (ECDSA is not byte deterministic).
-        # Persist the exact replacement note before upload; no public publication is changed.
-        current = api(f"releases/{item['id']}", "PATCH", {"body": notes})
-        require(current["draft"] and current["body"] == notes, "draft notes did not read back")
-        upload_asset(item, new["path"])
-        assets = read_assets(item["id"])
-        require(set(assets) == {FIXED} and download(assets[FIXED], work / "verify.zip") == new["digest"],
-                "formal asset readback differs")
-        verify_final(work / "verify.zip", a.public, new["note"], a.version)
+    elif item["body"] != notes:
+        # Persist replacement signatures before uploading anything on a draft retry.
+        item = api(f"releases/{item['id']}", "PATCH", {"body": notes})
+    require(item["draft"] and not item["prerelease"] and item["tag_name"] == a.version and
+            item["body"] == notes, "draft notes did not read back")
+    for name in placeholders:
+        api(f"releases/assets/{assets.pop(name)['id']}", "DELETE")
+    expected = {FIXED: windows["digest"], **linux(new)}
+    for name in expected:
+        if name not in assets:
+            path = new["path"] if name == FIXED else new["linux_dir"] / name
+            upload_asset(item, path, linux(new))
+
+    assets = read_assets(item["id"])
+    require(set(assets) == set(expected), "unexpected formal release asset set")
+    verified = {}
+    for name, sha in expected.items():
+        asset = assets[name]
+        require(download(asset, work / name) == sha, "formal asset readback differs")
+        verified[name] = (asset["id"], asset["size"])
+    verify_final(work / FIXED, a.public, windows["note"], a.version)
+
+    def check_snapshot(live):
+        require(live.keys() == verified.keys(), "formal asset set changed after download")
+        for name, asset in live.items():
+            require((asset["id"], asset["size"]) == verified[name] and asset["state"] == "uploaded"
+                    and asset.get("digest") in (None, "", "sha256:" + expected[name]),
+                    "formal asset identity, state or digest changed after download")
+
+    draft = api(f"releases/{item['id']}")
+    require(draft["id"] == item["id"] and draft["draft"] and not draft["prerelease"] and
+            draft["tag_name"] == a.version and draft["body"] == notes, "formal draft changed")
+    if "assets" in draft:
+        check_snapshot(index_assets(draft["assets"]))
     verify_formal_ref(a)
+    check_snapshot(read_assets(item["id"]))
     final = api(f"releases/{item['id']}", "PATCH", {"draft": False})
-    require(not final["draft"] and not final["prerelease"] and
-            final["body"] == (item["body"] if uploaded else notes), "formal publication did not read back")
+    require(not final["draft"] and not final["prerelease"] and final["id"] == item["id"] and
+            final["tag_name"] == a.version and final["body"] == notes, "formal publication did not read back")
 
 
 def main():
@@ -383,12 +484,18 @@ def main():
     p.add_argument("note", type=Path)
     for name in ("commit", "version", "ref_object"):
         p.add_argument(name)
+    p.add_argument("linux_dir", type=Path)
+    p.add_argument("linux_note", type=Path)
     a = p.parse_args()
     a.public = os.environ.get("SG_UPDATE_PUBLIC_KEY", "")
     require(os.environ["GH_REPO"] == REPO, "refusing to publish to a fork")
     note = a.note.read_text().strip()
     new = verify_final(a.final, a.public, note, DEV_TAG if a.mode == "dev" else a.version)
-    new["path"] = a.final
+    attach(new, a.linux_note.read_text(), a.public)
+    require(linux(new) == check_dist(a.linux_dir, a.commit, new["tag"], new["order"],
+                                    os.environ["GITHUB_RUN_ID"], os.environ["LINUX_MANIFEST_SHA256"]),
+            "signed Linux inventory differs from build")
+    new.update(path=a.final, linux_dir=a.linux_dir)
     require(new["commit"] == a.commit and payload_matches(a.final, a.raw),
             "final and prechecked build input differ")
     with tempfile.TemporaryDirectory(prefix="sg-release-back-") as temp:

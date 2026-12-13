@@ -42,14 +42,16 @@ printf 'fixture library' >pkg/runtime.dll
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$d/fixture.pem"
 public=$(openssl pkey -in "$d/fixture.pem" -pubout -outform DER | tail -c 64 | xxd -p -c 128)
 commit=0123456789abcdef0123456789abcdef01234567
-python3 - "$public" "$commit" <<'PY' >pkg/BUILD-MANIFEST.json
+export GITHUB_RUN_ID=123 PYTHONDONTWRITEBYTECODE=1
+export RUN_URL="https://github.com/ToolDream/shiguang/actions/runs/$GITHUB_RUN_ID"
+python3 - "$public" "$commit" "$RUN_URL" <<'PY' >pkg/BUILD-MANIFEST.json
 import hashlib
 import json
 from pathlib import Path
 import sys
 files = [dict(name=p.name, size=p.stat().st_size, sha256=hashlib.sha256(p.read_bytes()).hexdigest())
          for p in sorted(Path("pkg").iterdir()) if p.name != "BUILD-MANIFEST.json"]
-print(json.dumps(dict(repo="ToolDream/shiguang", commit=sys.argv[2], ref="refs/heads/main",
+print(json.dumps(dict(repo="ToolDream/shiguang", commit=sys.argv[2], run=sys.argv[3], ref="refs/heads/main",
     ref_object=sys.argv[2], target="x86_64-w64-mingw32", update_order="42",
     update_tag="dev-" + sys.argv[2][:12], update_public_key=sys.argv[1], files=files)))
 PY
@@ -65,8 +67,38 @@ if SG_UPDATE_PUBLIC_KEY="$public" SG_UPDATE_SIGNING_KEY="$(cat "$d/fixture.pem")
     python3 "$producer" "${args[@]:0:7}" 43; then
   echo "mismatched order was signed"; exit 1
 fi
+mkdir linux
+python3 - "$repo/scripts" "$commit" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from linux_assets import manifest, names
+root = Path("linux")
+for name in names(sys.argv[2], "dev-latest", 42):
+    (root / name).write_bytes(name.encode())
+manifest(root, sys.argv[2], "dev-latest", 42, "123")
+PY
+LINUX_MANIFEST_SHA256=$(sha256sum linux/linux.sha256 | cut -d ' ' -f1)
+export LINUX_MANIFEST_SHA256
 SG_UPDATE_PUBLIC_KEY="$public" SG_UPDATE_SIGNING_KEY="$(cat "$d/fixture.pem")" \
-  python3 "$producer" "${args[@]}" > note
+  python3 "$producer" "${args[@]}" --linux-dir linux > note
+python3 - "$repo/scripts" "$public" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from linux_assets import attach
+from update_release import record
+build = record(sys.argv[2], Path("note").read_text().strip(), "dev-latest")
+note = Path("final/linux-note").read_text()
+attach(build, note, sys.argv[2])
+assert len(build["linux"]) == 3
+try:
+    attach(build, note[:-5] + ("1" if note[-5] == "0" else "0") + " -->", sys.argv[2])
+except ValueError:
+    pass
+else:
+    raise AssertionError("bad Linux signature accepted")
+PY
 (cd final && sha256sum shiguang-windows-x64.zip >shiguang-windows-x64.zip.sha256)
 GH_REPO=ToolDream/shiguang MODE=commit COMMIT="$commit" SG_UPDATE_PUBLIC_KEY="$public" \
   SG_FINAL_UPDATE_NOTE="$d/note" SG_FINAL_UPDATE_TAG=dev-latest bash "$repo/scripts/verify_dist.sh" final

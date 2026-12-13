@@ -191,6 +191,14 @@ def seal(a):
             (a.mode == "release" and re.fullmatch(SEMVER, a.tag)), "invalid update build version")
     payload = inspect(a.zip)
     build = json.loads(payload[MANIFEST])
+    if a.linux_dir:
+        from linux_assets import check_dist, signed_note
+        run = os.environ.get("GITHUB_RUN_ID", "")
+        require(build.get("run") == os.environ.get("RUN_URL") == f"https://github.com/{REPO}/actions/runs/{run}",
+                "Windows build does not belong to this workflow run")
+        linux_build = dict(commit=a.commit, tag=DEV_TAG if a.mode == "dev" else a.tag, order=int(a.order))
+        linux_files = check_dist(a.linux_dir, **linux_build, run=run,
+                                 expected=os.environ["LINUX_MANIFEST_SHA256"])
     require(build["repo"] == a.repo and build["commit"] == a.commit
             and build["target"].startswith("x86_64-w64-mingw32")
             and build["update_order"] == a.order and build["update_tag"] == a.tag
@@ -207,6 +215,8 @@ def seal(a):
         require(actual == SPKI_PREFIX + bytes.fromhex(public), "configured signing key does not match pinned P-256 key")
         def sign(body):
             return signature_rs(openssl("dgst", "-sha256", "-sign", str(path), data=body))
+        if a.linux_dir:
+            (a.output.parent / "linux-note").write_text(signed_note(linux_build, linux_files, sign))
         payload[INVENTORY] = inventory
         payload[PROOF] = sign(inventory).encode("ascii")
         write_zip(payload, a.output, final=True)
@@ -228,6 +238,7 @@ def main():
     inspect_cmd = sub.add_parser("inspect")
     inspect_cmd.add_argument("zip", type=Path)
     sign_cmd = sub.add_parser("sign")
+    sign_cmd.add_argument("--linux-dir", type=Path)
     sign_cmd.add_argument("zip", type=Path)
     sign_cmd.add_argument("output", type=Path)
     sign_cmd.add_argument("mode", choices=("dev", "release"))

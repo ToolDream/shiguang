@@ -6,6 +6,8 @@ mode=${1:?用法: publish.sh dev|release}
 : "${GH_TOKEN:?需要 GH_TOKEN}"
 : "${GH_REPO:?需要 GH_REPO}"
 : "${RUN_URL:?需要 RUN_URL}"
+: "${LINUX_MANIFEST_SHA256:?需要同一运行的 Linux 构件摘要}"
+: "${GITHUB_RUN_ID:?需要运行 ID}"
 dist=${DIST:-dist}
 zip="$dist/shiguang-windows-x64.zip"
 [ "${ZIP_NAME:-shiguang-windows-x64.zip}" = shiguang-windows-x64.zip ] || exit 1
@@ -37,7 +39,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export PYTHONDONTWRITEBYTECODE=1
 SG_UPDATE_SIGNING_KEY="${SG_UPDATE_SIGNING_KEY:-}" python3 "$here/update_release.py" sign "$zip" "$work/shiguang-windows-x64.zip" \
-  "$mode" "$GH_REPO" "$version" "$commit" "$order" >"$work/signed-note"
+  "$mode" "$GH_REPO" "$version" "$commit" "$order" --linux-dir "$dist/linux" >"$work/signed-note"
 # Never pass the private key to the remote adapter or gh.
 unset SG_UPDATE_SIGNING_KEY
 (cd "$work" && sha256sum shiguang-windows-x64.zip >shiguang-windows-x64.zip.sha256)
@@ -49,4 +51,4 @@ else
     bash "$here/verify_dist.sh" "$work"
 fi
 python3 "$here/update_publish.py" "$mode" "$zip" "$work/shiguang-windows-x64.zip" \
-  "$work/signed-note" "$commit" "$version" "$ref_object"
+  "$work/signed-note" "$commit" "$version" "$ref_object" "$dist/linux" "$work/linux-note"

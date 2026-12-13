@@ -1,6 +1,6 @@
 # 构建与发布流水线
 
-唯一工作流是 `.github/workflows/build.yml`，三个 job：Windows x64 测试与构建、开发版预发布、正式版本。
+唯一工作流是 `.github/workflows/build.yml`。Windows x64、Linux x86_64 和 Apple 三个 job 并行执行；开发版和正式版发布都要求三个 job 成功。Apple 保留原有 macOS、iPhone 未签名构建与单测，不发布安装包。
 
 ## 触发
 
@@ -15,6 +15,8 @@
 
 ## 构建 job
 
+### Windows x64
+
 在 `windows-2022` 上依次执行：
 
 1. 检出本仓库，并把 Leaf 检出到 `leaf/`，核对提交确为 `7e42bff0d1e7c91f936a3212946c06bcff1f1ff2`。
@@ -25,11 +27,20 @@
 6. 先用 Microsoft Defender 扫描待分发的文件；不通过则停止。把 zip 解到空目录，用只含 System32 的 `PATH` 启动，等待主窗口 `Shiguang.Controller` 出现后结束进程。
 7. 上传构件 `shiguang-windows-x64`，保留 14 天。
 
+### Linux x86_64
+
+1. `ubuntu-24.04` 使用 GTK 4.14、Wayland 1.22、固定的 Nim 2.2.6（本地源码构建允许更高版本）和 Leaf `dda15b4de1a082fdeecf6ea3d120ed0d130b5613`。只缓存 APT 下载的依赖包，不缓存编译目录、分发产物或密钥。
+2. `scripts/build_linux.sh --test` 验证私有 Wayland 共享内存取屏、选区标注、保存和复制导出；另跑发布状态机、构件异常、临时测试签名与 Windows 更新客户端解包回归。不访问桌面。
+3. `scripts/build_linux.sh` 生成唯一 ELF，`python3 -B scripts/package_linux.py` 将其打成 `.tar.gz`、pacman `.pkg.tar.zst` 和 `.deb`。逐包解开比对字节与执行位，检查架构、动态库、版本与依赖；用 dpkg-deb、APT 模拟安装和独立 Arch 容器内的 pacman 真实安装及 `ldd -r` 检查。
+4. `shiguang-linux-x86_64` 构件保留 14 天；`linux.sha256` 绑定仓库、源码提交、tag、第一父链序号、运行 ID 和三个包的 SHA-256。发布时从同一 run 下载两平台构件。联合签名前，要求 Windows `BUILD-MANIFEST.json` 的 `run` 和 `RUN_URL` 都等于由可信仓库与当前 `GITHUB_RUN_ID` 组成的运行链接。以 Linux 构建 job 输出独立核对清单摘要，重算固定集合中的全部哈希，再用单独的 `shiguang-linux/1` 域签署与 Windows 相同的源码身份及 Linux 文件清单。Windows 更新记录与 ZIP 格式不变，Linux 不接入客户端更新。
+
 ## 开发版预发布
 
 `main` 的新流水线交付后，开发版只使用一个预发布 **`dev-latest`**，固定下载资产名
 `shiguang-windows-x64.zip`。开发构建身份仍显示 `dev-<提交前 12 位>`；固定机器 tag 不是版本号。
-跨提交的发布 job 串行。切换前核对远端 main、签名源码顺序和资产；旧作业不能覆盖较新的版本。
+Linux 三包使用含版本号的文件名。签名清单随当前、待切换和待清理记录分别保存；先上传并逐件下载验哈希，再切换 Windows 和发布说明。说明列出当前四个包的 SHA-256，确认回读成功才清理上一批。旧的仅 Windows 的 `dev-latest` 可在同一提交补入 Linux，不替换已签 ZIP。上传中断后只续传受签名约束的文件、清理已核实的占位或旧资产；未知文件、内容不符或缺少当前包会阻止发布。
+
+跨提交的发布 job 串行。切换固定名、推进机器 tag 和提交发布说明前，复核远端 Release、完整资产集合、ID、状态和下载内容。遇到漂移就停止，不删除未知资产。两种发布重跑时，若当前已有 Linux 签名记录，还要逐文件比对公开说明中的 SHA-256 清单；不一致则只报错，不自动改写。
 同提交重跑保留已校验的发布。机器 tag 只允许快进，不接管未知 tag/Release，也不移动正式 tag。
 
 没有旧开发版时首次建 draft。若已有唯一的旧 `dev-<SHA>` 开发 Release，先核旧机器记录、Git tag 与 ZIP，
@@ -49,9 +60,11 @@
 
 正式 tag 必须事先存在：自行 `git tag` 并推送即可触发，流水线只接受已存在的 tag，不创建、不删除、也不移动任何 tag。发布分三步：
 
-1. 在不可见的 draft 中上传 zip。
-2. 用 REST 接口回读资产：数值资产 id、文件名、大小与 SHA-256 必须与本地一致。
+1. 在不可见的 draft 中保存两份签名记录，上传 Windows ZIP 和三个 Linux 包；中断后只补缺失项。
+2. 用 REST 接口核对完整资产集合，按数值 ID 逐件下载核对大小和签名清单中的 SHA-256，重新验签 ZIP，回读 draft 说明。
 3. 按完整 ref（`refs/tags/...`）重新解析远端 tag，要求仍指向本次构建的提交且 ref 对象未被替换，然后才公开。
+
+**恢复正式 draft：只重跑原 run 的发布 job `publish-release`，复用原 Windows 和 Linux 构件。** 不要重跑全部构建；即使源码提交不变，重建也可能改变包内构建时间等内容，导致已有 draft 无法通过不可变校验。原构件过期或内容不符时保留 draft，停止自动发布。
 
 正式包使用签名更新记录和正式 ref 对象记录绑定身份。已公开同身份版本只读核对；构建内容不同或身份不明则不覆盖。历史版本若仍匹配旧机器记录及资产可只读核验，但只读成功不代表它具有自动更新签名；不会回填旧发布。
 
@@ -78,7 +91,7 @@
 测试通道无滚动记录时按固定 dev-latest 查询。列表请求、列表解析和此时真正需要的补充查询一样，出错即本次检查失败，
 不会被当成“没有更新”。范围外的旧发布不会触发自动降级。
 
-## 包内容
+## Windows 包内容
 
 | 文件 | 内容 |
 | --- | --- |
@@ -92,7 +105,9 @@
 
 ## 校验已下载的包
 
-以下命令在解压后的目录内执行：
+Linux：从 [dev-latest](https://github.com/ToolDream/shiguang/releases/tag/dev-latest) 或[正式发布](https://github.com/ToolDream/shiguang/releases) 下载后按[Linux 安装指南](linux.md#下载与安装)先核对发布说明里的 SHA-256。运行仍需 GTK 4.14+ 和支持共享内存取屏的 Wayland 合成器。
+
+Windows ZIP：以下命令在解压后的目录内执行：
 
 - Linux：`sha256sum -c SHA256SUMS.txt`
 - macOS：`shasum -a 256 -c SHA256SUMS.txt`
@@ -110,6 +125,6 @@ MODE=ref REF=refs/tags/v1.2.3 GH_REPO=<owner/repo> GH_TOKEN=<token> bash scripts
 
 ## 发布脚本
 
-`scripts/publish.sh dev|release` 由流水线调用，也可手工运行。需要 `GH_TOKEN`、`GH_REPO`、`RUN_URL`；`dev` 模式另需 `SHA`，`release` 模式另需完整 `REF`；可选 `DIST`（默认 `dist`）与 `ZIP_NAME`。发布 job 是唯一持有 `contents: write` 的环节，其余只有读权限，使用默认 `GITHUB_TOKEN`，不需要 PAT。
+`scripts/publish.sh dev|release` 由流水线调用。Windows 构件位于 `dist/`，Linux 构件单独位于 `dist/linux/`。需要 `GH_TOKEN`、`GH_REPO`、`RUN_URL`、`GITHUB_RUN_ID`、`LINUX_MANIFEST_SHA256` 和上述签名配置；`dev` 模式另需 `SHA`，`release` 模式另需完整 `REF`；可选 `DIST`（默认 `dist`）与 `ZIP_NAME`。发布 job 是唯一持有 `contents: write` 的环节，其余只有读权限，使用默认 `GITHUB_TOKEN`，不需要 PAT。
 
 工作流仍由 push 或手动触发；只开 PR（包括 fork）不会触发本工作流，不能计为 PR 测试覆盖。

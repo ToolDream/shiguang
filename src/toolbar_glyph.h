@@ -147,9 +147,11 @@ static void aa_glyph(HDC dc, RECT r, int dpi, int action, const Panel *p, COLORR
     aa_tile(dc, icon, glyph, !swatch_mode && shape == ELLIPSE, swatch_mode,
             swatch_mode ? palette[index] : 0, ring_color, ink, face, stroke_weight);
     if (!rect_empty(layout.badge)) {
+        BOOL expanded = p->open_id == action + 1;
         COLORREF badge_ink = c->high_contrast ? ink
-            : (action == ACT_SHAPES && p->tool <= DIAMOND ? c->active_ink : c->muted);
-        aa_tile(dc, layout.badge, action == ACT_SHAPES && p->shapes_open ? caret_up_glyph : caret_glyph, FALSE, FALSE, 0, 0, badge_ink, face, 0);
+            : (expanded || (action == ACT_SHAPES && p->tool <= DIAMOND) ? c->active_ink : c->muted);
+        aa_tile(dc, layout.badge, expanded ? caret_up_glyph : caret_glyph,
+                FALSE, FALSE, 0, 0, badge_ink, face, 0);
     }
 }
 #endif

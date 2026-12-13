@@ -22,7 +22,76 @@ static void history_test(void) {
     assert(!history_undo(&h) && !history_redo(&h));
 }
 
+static void popup_placement_test(void) {
+    Rect screen = {0, 0, 1280, 800};
+    // VM203: opening downward from this upturned bar hid the top middle grip.
+    Rect area = {210, 356, 870, 770};
+    Dock bar = editor_dock(area, screen, 96, 8, BAR_BUTTONS);
+    assert(bar.bounds.top == 308 && bar.bounds.bottom == 348);
+    Dock shapes = editor_menu(bar, screen, 96, 8, SHAPES);
+    Dock colors = editor_popup(bar, screen, 8, COLORS);
+    assert(shapes.bounds.bottom == 300 && shapes.bounds.left == bar.bounds.left);
+    assert(colors.bounds.bottom == 300 && colors.bounds.left == bar.bounds.left);
+
+    // Both directions fit: keep the normal downward anchor below the selection.
+    area = (Rect){210, 30, 870, 444};
+    bar = editor_dock(area, screen, 96, 8, BAR_BUTTONS);
+    assert(editor_menu(bar, screen, 96, 8, SHAPES).bounds.top == bar.bounds.bottom + 8);
+    assert(editor_popup(bar, screen, 8, COLORS).bounds.top == bar.bounds.bottom + 8);
+
+    // Too little space above. Use either free side rather than opening into a grip.
+    Rect tall[] = {{0, 64, 870, 799}, {400, 64, 1280, 799}};
+    for (int i = 0; i < 2; ++i) {
+        bar = editor_dock(tall[i], screen, 96, 8, BAR_BUTTONS);
+        Dock panels[] = {editor_menu(bar, screen, 96, 8, SHAPES), editor_popup(bar, screen, 8, COLORS)};
+        for (int j = 0; j < 2; ++j) {
+            Rect p = panels[j].bounds;
+            assert(p.left >= 0 && p.top >= 0 && p.right <= screen.right && p.bottom <= screen.bottom);
+            assert(rect_empty(intersect_rect(p, bar.bounds)));
+            assert(i ? p.right <= tall[i].left - GRIP_RADIUS : p.left >= tall[i].right + GRIP_RADIUS);
+        }
+    }
+
+    // No completely clear side. A partial right margin beats covering the entire
+    // panel width on the selection. Never trade the toolbar for this improvement.
+    area = (Rect){0, 64, 1190, 799};
+    bar = editor_dock(area, screen, 96, 8, BAR_BUTTONS);
+    shapes = editor_menu(bar, screen, 96, 8, SHAPES);
+    colors = editor_popup(bar, screen, 8, COLORS);
+    assert(shapes.bounds.right == screen.right && shapes.bounds.top >= bar.bounds.bottom);
+    // The shorter palette still fits next to the toolbar, entirely outside the selection.
+    assert(colors.bounds.right == bar.bounds.left - 8 && colors.bounds.top == bar.bounds.top);
+
+    // Across a full-width selection there is no clear side. Keep the list
+    // between two top grips instead of hiding the middle one at x=239.
+    screen = (Rect){0, 0, 480, 800};
+    area = (Rect){0, 64, 480, 799};
+    bar = editor_dock(area, screen, 96, 8, BAR_BUTTONS);
+    shapes = editor_menu(bar, screen, 96, 8, SHAPES);
+    assert(shapes.bounds.top >= bar.bounds.bottom && shapes.bounds.left > GRIP_RADIUS);
+    assert(shapes.bounds.right <= 239 - GRIP_RADIUS || shapes.bounds.left > 239 + GRIP_RADIUS);
+    assert(shapes.bounds.right <= 479 - GRIP_RADIUS);
+
+    // A wrapped bar leaves exactly one palette row. Drop the gap instead of
+    // covering buttons, even though the shape list cannot fit here.
+    screen = (Rect){0, 0, 320, 120};
+    bar = editor_dock((Rect){0, 0, 300, 4}, screen, 96, 8, BAR_BUTTONS);
+    colors = editor_popup(bar, screen, 8, COLORS);
+    assert(bar.cols == 8 && bar.cell == 36);
+    assert(colors.bounds.top == bar.bounds.bottom && colors.bounds.bottom == screen.bottom);
+
+    screen = (Rect){-2560, -1600, 0, 0};
+    area = (Rect){-2140, -888, -820, -60};
+    bar = editor_dock(area, screen, 192, 16, BAR_BUTTONS);
+    shapes = editor_menu(bar, screen, 192, 16, SHAPES);
+    colors = editor_popup(bar, screen, 16, COLORS);
+    assert(shapes.cell == 68 && shapes.bounds.bottom == bar.bounds.top - 16);
+    assert(colors.cell == 80 && colors.bounds.bottom == bar.bounds.top - 16);
+    assert(shapes.bounds.top >= screen.top && colors.bounds.left == bar.bounds.left);
+}
+
 static void layout_test(void) {
+    popup_placement_test();
     Rect screens[] = {{-800, -200, 0, 600}, {0, 0, 1024, 768}};
     Rect area = {-520, 80, -40, 300};
     // Shapes, arrow, pen, text, color | undo, redo | save | cancel, confirm.
@@ -120,39 +189,43 @@ static void layout_test(void) {
     row = editor_menu_item((Rect){0, 0, 3, 40}, 96);
     assert(row.icon.right <= 3 && row.icon.bottom <= 40 && row.check.right <= 3);
 
-    // Glyphs scale by DPI and keep one size for plain and menu buttons; a menu button
-    // centers the icon plus a side chevron, and only tight cells shrink the glyph.
+    // Full cells, actual inset hit boxes, compact buttons and tiny fallback.
     const struct { int w, h, dpi, icon, badge; } sizes[] = {
-        {36, 36, 96, 18, 8}, {40, 40, 96, 18, 8}, {64, 64, 144, 27, 12},
-        {88, 88, 192, 36, 16}, {22, 24, 96, 13, 6}, {2, 2, 96, 2, 0}
+        {36,36,96,18,6}, {40,40,96,18,6}, {64,64,144,27,9}, {88,88,192,36,12},
+        {34,34,96,18,5}, {38,38,96,18,6}, {50,50,144,27,7}, {56,56,144,27,9},
+        {68,68,192,36,10}, {76,76,192,36,12}, {22,24,96,13,3}, {2,2,96,2,0}
     };
     for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
         int w = sizes[i].w, h = sizes[i].h, dpi = sizes[i].dpi;
-        Rect button = {0, 0, w, h};
+        Rect button = {-11, 23, w - 11, h + 23};
         GlyphLayout plain = editor_glyph_layout(button, dpi, 0);
         GlyphLayout menu = editor_glyph_layout(button, dpi, 1);
         assert(plain.icon.right - plain.icon.left == sizes[i].icon && rect_empty(plain.badge));
         assert(menu.icon.right - menu.icon.left == sizes[i].icon);
         assert(menu.icon.top == plain.icon.top && menu.icon.bottom == plain.icon.bottom);
-        assert(menu.icon.top >= 0 && menu.icon.bottom <= h);
-        assert(plain.icon.left == (w - sizes[i].icon) / 2 && menu.icon.left >= 0 && menu.icon.right <= w);
+        assert(menu.icon.left == plain.icon.left && menu.icon.right == plain.icon.right);
+        assert(menu.icon.top == button.top + (h - sizes[i].icon) / 2 && menu.icon.bottom <= button.bottom);
+        assert(menu.icon.left == button.left + (w - sizes[i].icon) / 2 && menu.icon.right <= button.right);
         if (sizes[i].badge) {
-            assert(menu.badge.right - menu.badge.left == sizes[i].badge);
-            assert(menu.badge.bottom - menu.badge.top == sizes[i].badge);
-            assert(menu.icon.right < menu.badge.left && menu.badge.right <= w);
-            assert(menu.badge.top >= 0 && menu.badge.bottom <= h);
-            // The chevron sits beside the icon, vertically centered, and the pair is centered.
-            int icon_mid = menu.icon.top + menu.icon.bottom, badge_mid = menu.badge.top + menu.badge.bottom;
-            assert(abs(icon_mid - badge_mid) <= 1);
-            assert(abs(menu.icon.left - (w - menu.badge.right)) <= 1);
-        } else assert(rect_empty(menu.badge) && menu.icon.left == plain.icon.left);
+            Rect b = menu.badge;
+            assert(b.right-b.left == sizes[i].badge && b.bottom-b.top == sizes[i].badge);
+            assert(rect_empty(intersect_rect(b,menu.icon)) && b.left >= menu.icon.right);
+            assert(b.top > (menu.icon.top + menu.icon.bottom)/2 && b.bottom > menu.icon.bottom);
+            assert(abs(b.top + b.bottom - 2 * menu.icon.bottom) <= 1);
+            assert(button.right - b.right >= w/10 && button.bottom - b.bottom >= h/10);
+            int pad=(dpi+48)/96; // Selector focus border starts here.
+            assert(b.right <= button.right-pad-1 && b.bottom <= button.bottom-pad-1);
+            assert(menu.icon.left >= button.left+pad+1 && menu.icon.top >= button.top+pad+1);
+        } else assert(rect_empty(menu.badge));
+    }
+    for (int w=2; w<=80; ++w) for (int h=2; h<=80; ++h) {
+        GlyphLayout g = editor_glyph_layout((Rect){0,0,w,h},96,1);
+        assert(g.badge.top>=0 && g.badge.bottom<=h && g.badge.right<=w);
+        assert(rect_empty(intersect_rect(g.icon,g.badge)));
     }
     GlyphLayout offset = editor_glyph_layout((Rect){10, 20, 50, 60}, 96, 1);
-    assert(offset.icon.left == 16 && offset.icon.top == 31);
-    assert(offset.badge.left == 35 && offset.badge.top == 36);
-    // The chevron shares the glyph's vertical centre, not the row's.
-    assert(offset.badge.top + (offset.badge.bottom - offset.badge.top) / 2 ==
-           offset.icon.top + (offset.icon.bottom - offset.icon.top) / 2);
+    assert(offset.icon.left == 21 && offset.icon.top == 31);
+    assert(offset.badge.left == 39 && offset.badge.top == 46);
 }
 
 static void selection_edges_test(void) {

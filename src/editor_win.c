@@ -216,7 +216,8 @@ static void draw_icon(const DRAWITEMSTRUCT *item, const Panel *p) {
     BOOL hot = item->hwndItem && GetCursorPos(&cursor) && WindowFromPoint(cursor) == item->hwndItem;
     BOOL pressed = (item->itemState & ODS_SELECTED) != 0;
     BOOL disabled = (item->itemState & ODS_DISABLED) != 0;
-    BOOL active = !disabled && (selected || pressed);
+    BOOL selector = action == ACT_SHAPES || action == ACT_COLOR;
+    BOOL active = !disabled && (selected || pressed || p->open_id == action + 1);
     const UiPalette *c = &ui_colors;
     SetDCBrushColor(dc, c->surface);
     FillRect(dc, &r, GetStockObject(DC_BRUSH));
@@ -224,10 +225,7 @@ static void draw_icon(const DRAWITEMSTRUCT *item, const Panel *p) {
     int dpi = (int)GetDpiForWindow(p->window);
     if (!dpi) dpi = 96;
     int w = r.right - r.left, h = r.bottom - r.top, extent = w < h ? w : h;
-    // The state block is compact inside the full-cell hit target: a 30 DIP block in a
-    // 40 DIP cell. AA glyph tiles stay well inside it, so no face color leaks at edges.
-    int inset = MulDiv(4, dpi, 96);
-    if (inset > extent / 8) inset = extent / 8;
+    int inset = editor_state_inset(extent, dpi, selector);
     RECT state = r;
     InflateRect(&state, -inset, -inset);
     int radius = MulDiv(6, dpi, 96);
@@ -238,14 +236,18 @@ static void draw_icon(const DRAWITEMSTRUCT *item, const Panel *p) {
                     hover && !c->high_contrast ? c->hover : c->surface;
     if (face != c->surface)
         ui_aa_round_rect(dc, state, radius, c->surface, face, face, FALSE);
-    // A 1 DIP anti-aliased ring hugs the state block and stays clear of the 18 DIP glyph.
-    BOOL focused = (item->itemState & ODS_FOCUS) != 0;
-    if (focused && !disabled && !c->high_contrast) {
-        RECT ring = state;
-        InflateRect(&ring, -1, -1);
+    BOOL focused = !disabled && (item->itemState & ODS_FOCUS) &&
+        !(item->itemState & ODS_NOFOCUSRECT) &&
+        (!item->hwndItem || !(SendMessageW(item->hwndItem, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS));
+    if (focused && !c->high_contrast) {
+        // Selector tiles blit an opaque background. Keep the entire ring
+        // outside both tiles, including the corner indicator at compact DPI.
+        RECT ring = selector ? r : state;
+        int pad = selector ? MulDiv(1, dpi, 96) : 1;
+        InflateRect(&ring, -pad, -pad);
         int ring_radius = radius > 2 ? radius - 1 : 2;
         if (ring.right - ring.left >= 2 * ring_radius && ring.bottom - ring.top >= 2 * ring_radius)
-            ui_aa_round_rect(dc, ring, ring_radius, face, face, c->focus, TRUE);
+            ui_aa_round_rect(dc, ring, ring_radius, selector ? c->surface : face, face, c->focus, TRUE);
     }
     COLORREF ink = disabled ? c->muted : active ? c->active_ink : c->ink;
     if (!disabled && !c->high_contrast) {
@@ -283,6 +285,13 @@ static LRESULT CALLBACK panel_button_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp
                                           UINT_PTR id, DWORD_PTR ref) {
     (void)ref;
     if (msg == WM_NCDESTROY) RemoveWindowSubclass(w, panel_button_proc, id);
+    // A click gives the native button focus, not a keyboard cue. Update
+    // UI state before DefSubclassProc handles the click and repaints it.
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
+        SendMessageW(w, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+        SendMessageW(w, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS), 0);
+    if (msg == WM_UPDATEUISTATE) InvalidateRect(w, NULL, FALSE);
     if (msg == WM_MOUSEMOVE) {
         TRACKMOUSEEVENT track = {.cbSize = sizeof track, .dwFlags = TME_LEAVE, .hwndTrack = w};
         TrackMouseEvent(&track);
@@ -291,7 +300,7 @@ static LRESULT CALLBACK panel_button_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp
     if (msg == WM_MOUSELEAVE) InvalidateRect(w, NULL, FALSE);
     if ((msg == WM_CHAR || msg == WM_SYSCHAR) && wp == 27) return 0;
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
-        (wp == VK_ESCAPE || wp == VK_RETURN ||
+        (wp == VK_ESCAPE || wp == VK_RETURN || wp == VK_TAB ||
          ((wp == 'S' || wp == 'Z') && GetKeyState(VK_CONTROL) < 0))) {
         HWND overlay = GetAncestor(w, GA_ROOTOWNER);
         if (overlay && overlay != w) {
@@ -433,7 +442,7 @@ BOOL open_panel(Panel *p, HINSTANCE instance, HWND owner, Dock d, int first, int
             close_panel(p);
             return FALSE;
         }
-        HWND button = CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        HWND button = CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             0, 0, 0, 0, p->window, (HMENU)(intptr_t)(action + 1), instance, NULL);
         if (!button || !place_panel_button(button, d, i) || !SetWindowSubclass(button, panel_button_proc, 1, 0)) {
             close_panel(p);

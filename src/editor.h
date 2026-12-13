@@ -25,7 +25,11 @@ void history_clear(History *history);
 
 // Icon grids leave inset at 0. A vertical list (cols == 1) places full-width rows of
 // height cell, starting inset pixels from each edge of bounds.
-typedef struct { Rect bounds; int cols, cell, inset; } Dock;
+typedef struct {
+    Rect bounds;
+    int cols, cell, inset;
+    Rect selection; // Toolbar only: same desktop coordinates as bounds.
+} Dock;
 size_t editor_screen(Rect area, const Rect *screens, size_t count);
 Dock editor_dock(Rect area, Rect screen, int dpi, int gap, int buttons);
 Dock editor_popup(Dock bar, Rect screen, int gap, int buttons);
@@ -34,6 +38,7 @@ typedef struct { Rect icon, text, check; } MenuItemLayout;
 MenuItemLayout editor_menu_item(Rect row, int dpi);
 typedef struct { Rect icon, badge; } GlyphLayout;
 GlyphLayout editor_glyph_layout(Rect button, int dpi, int menu);
+int editor_state_inset(int extent, int dpi, int selector);
 // Top, bottom, left, right stripes of the real selection, clipped to one surface.
 void selection_edges(Rect area, Rect clip, Rect edges[4]);
 enum { SEL_N = 1, SEL_E = 2, SEL_S = 4, SEL_W = 8, SEL_MOVE = 16 };

@@ -80,7 +80,7 @@ static Dock dock_grid(Rect screen, int preferred, int buttons) {
     for (int cell = min(preferred, min(w, h)); cell > 0; --cell) {
         int cols = min(buttons, w / cell);
         int rows = (buttons + cols - 1) / cols;
-        if (rows <= h / cell) return (Dock){{0, 0, cell * cols, cell * rows}, cols, cell, 0};
+        if (rows <= h / cell) return (Dock){{0, 0, cell * cols, cell * rows}, cols, cell, 0, {0}};
     }
     return (Dock){0};
 }
@@ -101,20 +101,61 @@ static Dock dock_bar(Rect area, Rect screen, int cell, int gap, int buttons) {
     int y = area.bottom + gap;
     if (y > screen.bottom - h) y = area.top - gap - h;
     if (y < screen.top) y = area.bottom - gap - h;
+    d.selection = area;
     return place(d, screen, area.right - d.bounds.right, y);
 }
 
+static int64_t overlap(Rect a, Rect b) {
+    Rect r = intersect_rect(a, b);
+    return rect_empty(r) ? 0 : (int64_t)(r.right - r.left) * (r.bottom - r.top);
+}
+
 static Dock place_popup(Dock d, Dock bar, Rect screen, int gap) {
-    Rect b = bar.bounds;
+    Rect b = bar.bounds, a = bar.selection;
     int h = d.bounds.bottom, w = d.bounds.right;
-    int y = b.bottom + gap;
-    if (y <= screen.bottom - h) return place(d, screen, b.left, y);
-    y = b.top - gap - h;
-    if (y >= screen.top) return place(d, screen, b.left, y);
-    if (b.right + gap <= screen.right - w) return place(d, screen, b.right + gap, b.top);
-    if (b.left - gap - w >= screen.left) return place(d, screen, b.left - gap - w, b.top);
-    // In an exceptionally small viewport, this transient panel may overlap the bar.
-    return place(d, screen, b.left, b.top - h);
+    int up = b.top - gap - h, down = b.bottom + gap;
+    int above = b.bottom <= a.top;
+    // Try the outward anchor first. Slide along the selection edges when
+    // opening inward, then try the ends of the bar on short screens.
+    int ys[] = {above ? up : down, above ? down : up, b.top, b.bottom - h};
+    EditPoint grips[SELECTION_GRIPS];
+    selection_grips(a, screen, grips);
+    int middle = grips[1].x; // Top centre grip.
+    int64_t best = INT64_MAX;
+    Dock result = place(d, screen, b.left, b.top - h);
+    for (size_t i = 0; i < sizeof ys / sizeof *ys; ++i) {
+        int side = i >= 2;
+        if (!side && (ys[i] < screen.top || ys[i] > screen.bottom - h)) continue;
+        int xs[7] = {b.left, b.right + gap, b.left - gap - w};
+        int count = 3;
+        // Only detach from the bar if that outer margin can fit the panel.
+        if (screen.right - a.right >= w + GRIP_RADIUS) xs[count++] = a.right + gap;
+        if (a.left - screen.left >= w + GRIP_RADIUS) xs[count++] = a.left - gap - w;
+        if (!side) {
+            xs[count++] = middle - gap - w;
+            xs[count++] = middle + gap;
+        }
+        for (int j = 0; j < count; ++j) {
+            Dock candidate = place(d, screen, xs[j], ys[i]);
+            Rect p = candidate.bounds;
+            if (side && p.left < b.right + gap && p.right > b.left - gap) continue;
+            int64_t cost = overlap(p, a);
+            for (int k = 0; k < SELECTION_GRIPS; ++k) {
+                int x = grips[k].x, y = grips[k].y;
+                cost += overlap(p, (Rect){x - GRIP_RADIUS, y - GRIP_RADIUS,
+                                         x + GRIP_RADIUS + 1, y + GRIP_RADIUS + 1});
+            }
+            if (!cost) return candidate;
+            if (cost < best) {
+                best = cost;
+                result = candidate;
+            }
+        }
+    }
+    // A wrapped bar may leave exactly one row. Sacrifice spacing before
+    // falling back to the clipped anchor and the menu's shorter rows.
+    if (best == INT64_MAX && gap > 0) return place_popup(d, bar, screen, 0);
+    return result;
 }
 
 Dock editor_popup(Dock bar, Rect screen, int gap, int buttons) {
@@ -135,7 +176,7 @@ Dock editor_menu(Dock bar, Rect screen, int dpi, int gap, int rows) {
         }
     }
     if (row <= 0) return (Dock){0};
-    Dock d = {{0, 0, min(scale96(160, dpi), w), row * rows + 2 * inset}, 1, row, inset};
+    Dock d = {{0, 0, min(scale96(160, dpi), w), row * rows + 2 * inset}, 1, row, inset, {0}};
     Dock preferred = place_popup(d, bar, screen, gap);
     if (rect_empty(intersect_rect(preferred.bounds, bar.bounds))) return preferred;
     // Use the larger vertical gap before allowing the list to cover its trigger.
@@ -195,26 +236,27 @@ GlyphLayout editor_glyph_layout(Rect button, int dpi, int menu) {
     int extent = min(w, h);
     if (extent <= 0) return (GlyphLayout){0};
     int room = extent - 2 * (extent / 16);
-    int badge = min(scale96(8, dpi), room / 3);
-    int gap = badge ? min(scale96(1, dpi), badge) : 0;
-    int max_side = room - badge - gap;
-    if (max_side <= 0 || !badge) {
-        badge = gap = 0;
-        max_side = room;
-    }
-    // Keep the main icon equal-sized across plain and menu buttons. A menu button
-    // centers the icon and a side chevron together; plain buttons center the icon.
-    int side = min(scale96(18, dpi), max_side);
-    int total = menu && badge ? side + gap + badge : side;
-    int x = button.left + (w - total) / 2;
+    // Both kinds use exactly the same centre and 18 DIP tile. Keep the
+    // existing compact fallback even when no indicator is requested.
+    int reserve = min(scale96(8, dpi), room / 3);
+    int side = min(scale96(18, dpi), room - reserve - min(scale96(1, dpi), reserve));
+    int x = button.left + (w - side) / 2;
     int y = button.top + (h - side) / 2;
     GlyphLayout layout = {.icon = {x, y, x + side, y + side}};
-    if (menu && badge) {
-        // The chevron shares the glyph's optical centre instead of the row's.
-        int bx = x + side + gap, by = y + (side - badge) / 2;
+    // The small chevron straddles the bottom baseline. Its opaque AA tile
+    // stays outside the main tile and inside the keyboard focus outline.
+    int badge = min(scale96(6, dpi), (extent - side + 1) / 2 - max(2, extent / 10));
+    if (menu && badge > 0) {
+        int bx = layout.icon.right, by = layout.icon.bottom - (badge + 1) / 2;
         layout.badge = (Rect){bx, by, bx + badge, by + badge};
     }
     return layout;
+}
+
+int editor_state_inset(int extent, int dpi, int selector) {
+    // Give the corner indicator a continuous background, without changing hit targets.
+    if (selector) return min(scale96(3, dpi), max(1, (extent - scale96(30, dpi)) / 2));
+    return min(scale96(4, dpi), extent / 8);
 }
 
 int valid_hotkey(uint32_t chord) {

@@ -79,7 +79,7 @@ static Panel toolbar, popup;
 static Dock bar_dock;
 static Rect bar_screen, escape_hint;
 static size_t bar_monitor;
-static int editor_gap, edit_color, popup_kind;
+static int editor_gap, edit_color;
 static Tool tool, shape;
 static HICON small_icon, large_icon;
 
@@ -427,7 +427,6 @@ static void close_overlays(void) {
     close_text();
     close_panel(&popup);
     close_panel(&toolbar);
-    popup_kind = 0;
     escape_hint = (Rect){0};
     canvas_close(&canvas);
     canvas_close(&shade);
@@ -1002,13 +1001,21 @@ static void editor_output(BOOL save) {
     }
 }
 
+static void focus_panel_button(HWND button) {
+    if (!button) return;
+    SendMessageW(button, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS), 0);
+    SetFocus(button);
+}
+
 static void dismiss_popup(void) {
-    close_panel(&popup);
-    if (toolbar.shapes_open) {
-        toolbar.shapes_open = FALSE;
-        InvalidateRect(toolbar.buttons[ACT_SHAPES], NULL, FALSE);
+    if (toolbar.open_id) {
+        HWND trigger = toolbar.buttons[toolbar.open_id - 1];
+        if (IsChild(popup.window, GetFocus()) && !(SendMessageW(popup.window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS))
+            focus_panel_button(trigger);
+        toolbar.open_id = 0;
+        InvalidateRect(trigger, NULL, FALSE);
     }
-    popup_kind = 0;
+    close_panel(&popup);
 }
 
 static void editor_action(int action) {
@@ -1019,7 +1026,7 @@ static void editor_action(int action) {
     }
     if (drawing || adjust_mode || !commit_text()) return;
     if (action == ACT_SHAPES || action == ACT_COLOR) {
-        int prior = popup_kind;
+        int prior = toolbar.open_id;
         dismiss_popup();
         if (prior == action + 1) return;
         BOOL shapes = action == ACT_SHAPES;
@@ -1028,11 +1035,8 @@ static void editor_action(int action) {
         Dock where = shapes ? editor_menu(bar_dock, bar_screen, dpi ? (int)dpi : 96, editor_gap, count)
                             : editor_popup(bar_dock, bar_screen, editor_gap, count);
         if (open_panel(&popup, instance, toolbar.window, where, shapes ? ACT_RECTANGLE : ACT_RED, count, editor_action)) {
-            popup_kind = action + 1;
-            if (shapes) {
-                toolbar.shapes_open = TRUE;
-                InvalidateRect(toolbar.buttons[ACT_SHAPES], NULL, FALSE);
-            }
+            toolbar.open_id = action + 1;
+            InvalidateRect(toolbar.buttons[action], NULL, FALSE);
             update_panel(&popup, tool, shape, edit_color, FALSE, FALSE);
         } else notice(L"无法打开标注菜单，请重试。");
         return;
@@ -1305,7 +1309,12 @@ static LRESULT CALLBACK overlay_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!(lp & (1L << 30))) capture_escape();
             } else if (msg == WM_KEYDOWN && !text_input && !(lp & (1L << 30))) {
                 uint32_t chord = key_chord((unsigned)wp, FALSE);
-                if (chord == VK_RETURN) editor_action(ACT_COPY);
+                if ((chord == VK_TAB || chord == (VK_TAB | (MOD_SHIFT << 8))) && !drawing && !adjust_mode) {
+                    HWND panel = popup.window ? popup.window : toolbar.window;
+                    HWND current = GetFocus();
+                    focus_panel_button(GetNextDlgTabItem(panel, IsChild(panel, current) ? current : NULL,
+                                                         chord != VK_TAB));
+                } else if (chord == VK_RETURN) editor_action(ACT_COPY);
                 else if (chord == 0x0253u) editor_action(ACT_SAVE);
                 else if (chord == 0x025au) editor_action(ACT_UNDO);
                 else break;

@@ -30,7 +30,7 @@ extern const COLORREF palette[COLORS];
 typedef struct {
     HWND window;
     HFONT menu_font;
-    BOOL shapes_open;
+    int open_id; // Expanded selector's control ID (action + 1), or 0.
     HWND buttons[BAR_BUTTONS];
     Tool tool, shape;
     int color;

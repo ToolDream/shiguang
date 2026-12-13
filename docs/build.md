@@ -1,5 +1,7 @@
 # 环境、架构与构建
 
+以下为 Windows 桌面版。Omarchy / Hyprland 使用[独立的 Linux 构建入口和 Leaf 版本](linux.md)。
+
 ## 环境
 
 - 运行：Windows x64（Windows 10 1703 或更新）。

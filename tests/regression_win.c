@@ -729,7 +729,9 @@ static void toolbar_glyph_test(void) {
         DRAWITEMSTRUCT item = {.CtlType = ODT_BUTTON, .CtlID = ACT_ARROW + 1, .hDC = dc,
                                .rcItem = {0, 0, side, side}};
         // WM_DRAWITEM uses this HWND's real DPI; only the direct path can select a DPI explicitly.
-        if (size == 0) {
+        int window_dpi = (int)GetDpiForWindow(toolbar.window);
+        int sample = window_dpi < 120 ? 0 : window_dpi < 168 ? 1 : 2;
+        if (size == sample) {
             assert(SendMessageW(toolbar.window, WM_DRAWITEM, ACT_ARROW + 1, (LPARAM)&item));
             assert_antialiased_arrow(pixels, side, ui_colors.surface, ui_colors.ink);
             for (int id = ACT_CANCEL; id <= ACT_COPY; ++id) {
@@ -743,11 +745,13 @@ static void toolbar_glyph_test(void) {
                 assert(colored > 0 && GetPixel(dc, 3, side / 2) == ui_colors.surface);
             }
             // Focus is a 1 DIP AA ring hugging the state block, not a dotted outer rectangle.
+            item.CtlID = ACT_ARROW + 1;
             item.itemState = ODS_FOCUS;
             assert(FillRect(dc, &item.rcItem, GetStockObject(WHITE_BRUSH)));
             assert(SendMessageW(toolbar.window, WM_DRAWITEM, ACT_ARROW + 1, (LPARAM)&item));
-            assert(GetPixel(dc, 5, side / 2) == ui_colors.focus);
-            assert(GetPixel(dc, 7, side / 2) == ui_colors.surface);
+            int ring = editor_state_inset(side, window_dpi, FALSE) + 1;
+            assert(GetPixel(dc, ring, side / 2) == ui_colors.focus);
+            assert(GetPixel(dc, ring + 2, side / 2) == ui_colors.surface);
             item.itemState = 0;
         }
         assert(FillRect(dc, &item.rcItem, GetStockObject(WHITE_BRUSH)));
@@ -759,6 +763,8 @@ static void toolbar_glyph_test(void) {
         Rect button = {0, 0, side, side};
         GlyphLayout plain = editor_glyph_layout(button, dpi, 0);
         GlyphLayout with_badge = editor_glyph_layout(button, dpi, 1);
+        assert(same_rect(plain.icon, with_badge.icon));
+        assert(with_badge.badge.top > side / 2 && with_badge.badge.left >= with_badge.icon.right);
         Panel glyph_panel = toolbar;
         for (int shape = 0; shape < SHAPES; ++shape) {
             int main[88] = {0}, popup[88] = {0}, badge_pixels = 0;
@@ -1120,13 +1126,92 @@ static int has_menu_ink(Canvas *image, Rect region) {
     return 0;
 }
 
+static void selector_focus_test(int action) {
+    HWND w = toolbar.buttons[action];
+    RECT r;
+    assert(GetClientRect(w,&r));
+    Canvas c = {0};
+    assert(canvas_open(&c,&(Image){r.right,r.bottom,NULL}));
+    DRAWITEMSTRUCT item = {.CtlType=ODT_BUTTON,.CtlID=action+1,.hwndItem=w,
+                           .rcItem=r,.hDC=c.dc,.itemState=ODS_FOCUS};
+    SendMessageW(w,WM_CHANGEUISTATE,MAKEWPARAM(UIS_CLEAR,UISF_HIDEFOCUS),0);
+    Canvas closed=render_panel_button(&toolbar,w);
+    SendMessageW(w,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(2,2));
+    SendMessageW(w,WM_LBUTTONUP,0,MAKELPARAM(2,2));
+    assert(toolbar.open_id==action+1 && popup.window);
+    assert(SendMessageW(w,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS);
+    Canvas open=render_panel_button(&toolbar,w);
+    Rect badge=editor_glyph_layout((Rect){0,0,r.right,r.bottom},GetDpiForWindow(w),1).badge;
+    BOOL changed=FALSE;
+    for (int y=badge.top;y<badge.bottom;++y)
+        for (int x=badge.left;x<badge.right;++x)
+            if (GetPixel(open.dc,x,y)!=GetPixel(closed.dc,x,y)) changed=TRUE;
+    assert(changed);
+    canvas_close(&closed);
+    int mid=r.right/2, edge=MulDiv(1,GetDpiForWindow(w),96);
+    for (int mode=0;mode<3;++mode) {
+        if (mode==1) {
+            SendMessageW(w,WM_KEYDOWN,VK_SHIFT,0);
+            assert(!(SendMessageW(w,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS));
+            item.itemState |= ODS_NOFOCUSRECT;
+        }
+        if (mode==2) item.itemState = ODS_FOCUS;
+        assert(SendMessageW(toolbar.window,WM_DRAWITEM,item.CtlID,(LPARAM)&item) && GdiFlush());
+        if (mode<2) {
+            assert(!memcmp(c.image.bgra,open.image.bgra,image_bytes(r.right,r.bottom)));
+        } else {
+            // The AA border may only partially cover the right/bottom pixel.
+            assert(GetPixel(c.dc,edge,mid)==ui_colors.focus);
+            for(int i=mid-3;i<=mid+3;++i) {
+                assert(GetPixel(c.dc,edge,i)!=GetPixel(open.dc,edge,i));
+                assert(GetPixel(c.dc,r.right-edge-1,i)!=GetPixel(open.dc,r.right-edge-1,i));
+                assert(GetPixel(c.dc,i,edge)!=GetPixel(open.dc,i,edge));
+                assert(GetPixel(c.dc,i,r.bottom-edge-1)!=GetPixel(open.dc,i,r.bottom-edge-1));
+            }
+            for (int y=badge.top;y<badge.bottom;++y)
+                for (int x=badge.left;x<badge.right;++x)
+                    assert(GetPixel(c.dc,x,y)==GetPixel(open.dc,x,y));
+        }
+        if(action==ACT_COLOR) assert(GetPixel(c.dc,mid,mid)==palette[toolbar.color]);
+    }
+    canvas_close(&open);
+    UiPalette prior=ui_colors;
+    ui_colors=ui_palette(FALSE,TRUE);
+    assert(SendMessageW(toolbar.window,WM_DRAWITEM,item.CtlID,(LPARAM)&item));
+    Canvas hidden={0};
+    assert(canvas_open(&hidden,&(Image){r.right,r.bottom,NULL}));
+    item.hDC=hidden.dc;
+    item.itemState|=ODS_NOFOCUSRECT;
+    assert(SendMessageW(toolbar.window,WM_DRAWITEM,item.CtlID,(LPARAM)&item) && GdiFlush());
+    assert(memcmp(hidden.image.bgra,c.image.bgra,image_bytes(r.right,r.bottom)));
+    canvas_close(&hidden);
+    canvas_close(&c);
+    ui_colors=prior;
+    if (action==ACT_COLOR) SendMessageW(popup.buttons[edit_color],BM_CLICK,0,0);
+    else SendMessageW(w,BM_CLICK,0,0);
+    assert(!popup.window && !toolbar.open_id);
+}
+
 static void shape_menu_test(void) {
     UiPalette saved = ui_colors;
     ui_colors = ui_palette(FALSE, FALSE);
+    // The capture overlay and toolbar are not part of the settings dialog.
+    SendMessageW(surfaces[bar_monitor].window,WM_KEYDOWN,VK_TAB,0);
+    assert(GetFocus()==toolbar.buttons[ACT_SHAPES]);
+    for (int id=ACT_ARROW;id<=ACT_COLOR;++id) {
+        SendMessageW(GetFocus(),WM_KEYDOWN,VK_TAB,0);
+        assert(GetFocus()==toolbar.buttons[id]);
+    }
+    SendMessageW(GetFocus(),WM_KEYDOWN,VK_TAB,0);
+    assert(GetFocus()==toolbar.buttons[ACT_SAVE]); // Empty undo and redo are not tab stops.
+    selector_focus_test(ACT_SHAPES);
+    selector_focus_test(ACT_COLOR);
     HWND trigger = toolbar.buttons[ACT_SHAPES];
     Canvas closed = render_panel_button(&toolbar, trigger);
     SendMessageW(trigger, BM_CLICK, 0, 0);
-    assert(popup.window && IsWindowVisible(popup.window) && toolbar.shapes_open);
+    assert(popup.window && IsWindowVisible(popup.window) && toolbar.open_id==ACT_SHAPES+1);
+    SendMessageW(trigger,WM_KEYDOWN,VK_TAB,0);
+    assert(GetFocus()==popup.buttons[0]);
     Canvas open = render_panel_button(&toolbar, trigger);
     Rect button = {0, 0, open.image.width, open.image.height};
     Rect badge = editor_glyph_layout(button, GetDpiForWindow(toolbar.window), TRUE).badge;
@@ -1156,7 +1241,7 @@ static void shape_menu_test(void) {
         canvas_close(&row);
     }
     SendMessageW(popup.buttons[ELLIPSE], BM_CLICK, 0, 0);
-    assert(!popup.window && !toolbar.shapes_open && tool == ELLIPSE && shape == ELLIPSE);
+    assert(!popup.window && !toolbar.open_id && tool == ELLIPSE && shape == ELLIPSE);
     ui_colors = saved;
 }
 
@@ -1368,17 +1453,26 @@ static void settings_nested_style_test(void) {
                            .lpszClassName = L"Shiguang.Test.SettingsNested"};
     assert(RegisterClassW(&cls));
     HWND window = CreateWindowExW(0, cls.lpszClassName, APP_TITLE, WS_OVERLAPPEDWINDOW,
-        0, 0, 680, 436, NULL, NULL, instance, NULL);
-    assert(window && sg_bind_settings(window));
+        0, 0, 0, 0, NULL, NULL, instance, NULL);
+    assert(window);
     int dpi = (int)GetDpiForWindow(window);
-    if (!dpi) dpi = 96;
+    assert(dpi > 0);
+    // Leaf sizes the client in DIPs; sg_bind_settings preserves it when replacing the frame.
+    int win_w = MulDiv(680, dpi, 96);
+    int win_h = MulDiv(436, dpi, 96);
+    RECT frame = {0, 0, win_w, win_h}, client;
+    assert(AdjustWindowRectExForDpi(&frame, (DWORD)GetWindowLongPtrW(window, GWL_STYLE), FALSE,
+                                    (DWORD)GetWindowLongPtrW(window, GWL_EXSTYLE), dpi));
+    assert(SetWindowPos(window, NULL, 0, 0, frame.right - frame.left, frame.bottom - frame.top,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    assert(GetClientRect(window, &client) && client.right == win_w && client.bottom == win_h);
+    assert(sg_bind_settings(window));
+    assert(GetClientRect(window, &client) && client.right == win_w && client.bottom == win_h);
 
     // Mirror Leaf's unified full-width title bar tree:
     // theme -> settings -> caption-row (caption + min + close) + caption-divider + workspace (sidebar + body).
     int cap_h = MulDiv(44, dpi, 96);
     int btn_w = MulDiv(44, dpi, 96);
-    int win_w = MulDiv(680, dpi, 96);
-    int win_h = MulDiv(436, dpi, 96);
     int side_w = MulDiv(180, dpi, 96);
     int body_y = cap_h + MulDiv(1, dpi, 96);
     int body_h = win_h - body_y;
@@ -1499,8 +1593,10 @@ static void settings_nested_style_test(void) {
         MAKELPARAM(title_r.left + MulDiv(24, dpi, 96), (title_r.top + title_r.bottom) / 2)) == HTCAPTION);
     assert(SendMessageW(window, WM_NCHITTEST, 0,
         MAKELPARAM(title_r.left + MulDiv(96, dpi, 96), (title_r.top + title_r.bottom) / 2)) == HTCAPTION);
-    assert(SendMessageW(window, WM_NCHITTEST, 0,
-        MAKELPARAM(title_r.right - MulDiv(40, dpi, 96), (title_r.top + title_r.bottom) / 2)) == HTCAPTION);
+    POINT blank = {title_r.right - MulDiv(40, dpi, 96), (title_r.top + title_r.bottom) / 2};
+    POINT local = blank;
+    assert(PtInRect(&title_r, blank) && ScreenToClient(window, &local) && PtInRect(&client, local));
+    assert(SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(blank.x, blank.y)) == HTCAPTION);
     assert(SendMessageW(window, WM_NCHITTEST, 0,
         MAKELPARAM((min_r.left + min_r.right) / 2, (min_r.top + min_r.bottom) / 2)) == HTCLIENT);
     assert(SendMessageW(window, WM_NCHITTEST, 0,

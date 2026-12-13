@@ -11,8 +11,8 @@ from zipfile import ZipFile
 
 from update_release import DEV_TAG, FIXED, NOTE, REPO, SHA, ZIP_LIMIT, EMBEDDED
 from update_release import digest, inspect, record, require, verify_final
-from update_rolling import BACKUP, STAGED, linux, publish
-from linux_assets import LINUX, attach, check_dist
+from update_rolling import BACKUP, STAGED, linux, previous, publish, staged
+from linux_assets import ARCH, DEB, PORTABLE, LINUX, attach, check_dist, legacy_names, version
 
 PREFIX = f"repos/{REPO}"
 OWNER = "<!-- shiguang-rolling-release/1 -->"
@@ -101,6 +101,25 @@ def linux_records(body, public, current, pending=None, retired=None):
 def checksums(build):
     files = {FIXED: build["digest"], **linux(build)}
     return ["", "SHA-256", "```", *(f"{sha}  {name}" for name, sha in files.items()), "```"]
+
+
+def download_notes(build, tag):
+    dev = tag == DEV_TAG
+    title = "拾光滚动开发版 dev-" + build["commit"][:12] if dev else "拾光截图 " + tag
+    lines = ["", title, f"- 源提交：{build['commit']}"]
+    if build.get("run"):
+        lines.append(f"- 构建运行：{build['run']}")
+    lines += ["", "### 选择下载包", f"- Windows x64：`{FIXED}`，完整解压后运行。"]
+    if linux(build):
+        identity = build["commit"], tag, build["order"]
+        portable, arch, deb = ((PORTABLE, ARCH, DEB) if PORTABLE in linux(build)
+                               else legacy_names(*identity))
+        lines += [f"- Omarchy / Arch x64：`{arch}`，用 pacman 安装。",
+                  f"- Ubuntu / Debian x64：`{deb}`，用 APT 安装。",
+                  f"- Linux x64 便携版：`{portable}`，解压后运行。",
+                  "", f"Linux 版本 {version(*identity)}，需 GTK 4.14+ 和支持共享内存取屏的 Wayland 合成器"
+                  "（如 Hyprland），不支持 X11。"]
+    return lines + checksums(build)
 
 
 def starter(asset):
@@ -222,10 +241,19 @@ class Rolling:
         require(self.current or self.pending, "rolling release has no ownership record")
         require(not self.current or not self.item["draft"], "committed rolling release is draft")
         linux_records(body, public, self.current, self.pending, self.retired)
-        packages = {**linux(self.current), **linux(self.pending), **linux(self.retired)}
+        packages = {}
+        for release in (self.current, self.pending, self.retired):
+            for name, sha in linux(release).items():
+                if release is not self.retired:
+                    packages.setdefault(name, set()).add(sha)
+                if release is self.pending:
+                    packages.setdefault(staged(name), set()).add(sha)
+                elif release is self.retired or self.pending:
+                    packages.setdefault(previous(name), set()).add(sha)
+        pending_uploads = {STAGED, *(staged(n) for n in linux(self.pending))}
         for name, asset in read_assets(self.item["id"]).items():
             require(name in {STAGED, BACKUP, FIXED, *packages}, "unknown development asset")
-            if self.pending and name in {STAGED, *linux(self.pending)} and starter(asset):
+            if self.pending and name in pending_uploads and starter(asset):
                 # GitHub may leave an empty upload placeholder on an interrupted upload.
                 # Retry will remove it only after validating signed transaction ownership.
                 self.meta[name] = asset
@@ -234,7 +262,7 @@ class Rolling:
             self.meta[name] = asset
             self.assets[name] = download(asset, self.work / name)
             if name in packages:
-                require(self.assets[name] == packages[name], "development Linux asset hash mismatch")
+                require(self.assets[name] in packages[name], "development Linux asset hash mismatch")
                 continue
             # Never authorize a state transition using merely advertised asset metadata.
             candidates = [p for p in (self.current, self.pending, self.retired) if p and
@@ -244,7 +272,10 @@ class Rolling:
             if item.get("legacy"):
                 verify_legacy_asset(self.work / name, item)
             else:
-                verify_final(self.work / name, self.public, item["note"], DEV_TAG)
+                verified = verify_final(self.work / name, self.public, item["note"], DEV_TAG)
+                # Same-commit migrations can reference one ZIP from two records.
+                for candidate in candidates:
+                    candidate["run"] = verified.get("run")
 
     def main_head(self):
         data = api("git/ref/heads/main")["object"]
@@ -271,9 +302,7 @@ class Rolling:
             for r, prefix in [(current, LINUX), (pending, LINUX_PENDING), (retired, LINUX_RETIRED)]:
                 if linux(r):
                     lines.append(prefix + r["linux_note"][len(LINUX):])
-            shown = current or pending
-            lines += ["", "拾光滚动开发版", f"- 源提交：{shown['commit']}",
-                      f"- 构建运行：{os.environ['RUN_URL']}", *checksums(shown)]
+            lines += download_notes(current or pending, DEV_TAG)
             fields = dict(body="\n".join(lines), name="拾光开发版", prerelease=True)
             expected_tag = DEV_TAG
             if not self.item:
@@ -326,7 +355,7 @@ class Rolling:
             self.delete(name)
         path = self.work / name
         shutil.copyfile(release["path"], path)
-        upload_asset(self.item, path, linux(self.pending))
+        upload_asset(self.item, path, {staged(n) for n in linux(self.pending)})
         asset = self.asset_snapshot(added=name)[name]
         require(download(asset, self.work / "uploaded.zip") == release["digest"],
                 "staged upload failed digest readback")
@@ -406,9 +435,10 @@ def formal(a, new, work):
         prior = record(a.public, signed, a.version)
         linux_records(notes, a.public, prior)
         ref_line = f"<!-- shiguang-formal-ref {a.ref_object} -->"
+        historical = not item["draft"] and set(linux(prior)) == set(legacy_names(a.commit, a.version, new["order"]))
         require(prior["commit"] == a.commit and prior["order"] == new["order"] and
                 ref_line in notes.splitlines() and set(assets) <= {FIXED, *linux(prior)} and
-                (not linux(prior) or linux(prior) == linux(new)),
+                (not linux(prior) or historical or linux(prior) == linux(new)),
                 "existing formal release identity differs; no writes")
         for name, asset in assets.items():
             if item["draft"] and starter(asset):
@@ -417,9 +447,8 @@ def formal(a, new, work):
             if name == FIXED:
                 uploaded = work / "existing.zip"
                 require(download(asset, uploaded) == prior["digest"], "immutable asset differs")
-                verify_final(uploaded, a.public, signed, a.version)
+                windows = verify_final(uploaded, a.public, signed, a.version)
                 require(payload_matches(uploaded, a.raw), "immutable payload differs; no writes")
-                windows = prior
             else:
                 require(download(asset, work / name) == linux(prior)[name],
                         "immutable Linux package differs; no writes")
@@ -429,9 +458,7 @@ def formal(a, new, work):
             return
 
     notes = "\n".join([f"<!-- shiguang-formal-ref {a.ref_object} -->", windows["note"],
-                       new["linux_note"], "", f"拾光截图 {a.version}", f"- 源提交：{a.commit}",
-                       f"- 构建运行：{os.environ['RUN_URL']}",
-                       *checksums(dict(windows, linux=linux(new)))])
+                       new["linux_note"], *download_notes(dict(windows, linux=linux(new)), a.version)])
     if not item:
         item = api("releases", "POST", dict(tag_name=a.version, name=f"拾光截图 {a.version}",
                    body=notes, prerelease=False, draft=True, target_commitish=a.commit))
@@ -474,6 +501,9 @@ def formal(a, new, work):
     final = api(f"releases/{item['id']}", "PATCH", {"draft": False})
     require(not final["draft"] and not final["prerelease"] and final["id"] == item["id"] and
             final["tag_name"] == a.version and final["body"] == notes, "formal publication did not read back")
+    if "assets" in final:
+        check_snapshot(index_assets(final["assets"]))
+    check_snapshot(read_assets(item["id"]))
 
 
 def main():

@@ -1,4 +1,5 @@
 """Package the one Ubuntu-built executable; verify the actual archive payloads."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -6,7 +7,7 @@ import subprocess
 import tempfile
 
 from linux_assets import DEV_TAG, manifest, names, version
-from update_release import require
+from update_release import REPO, digest, require
 
 ARCH_DEPS = ("glibc>=2.35", "gtk4>=4.14", "glib2", "cairo", "pango", "gdk-pixbuf2",
              "graphene", "libx11", "wayland>=1.20")
@@ -45,12 +46,18 @@ def pack(root, binary, commit, tag, order, epoch, run_id):
         license_file.parent.mkdir(parents=True)
         shutil.copy(binary, exe)
         shutil.copyfile("LICENSE", license_file)
+        identity = stage / "usr/share/shiguang/BUILD-MANIFEST.json"
+        identity.parent.mkdir()
+        identity.write_text(json.dumps(dict(repo=REPO, commit=commit, version=v, tag=tag,
+                                             order=order, sha256=digest(binary.read_bytes())),
+                                       sort_keys=True) + "\n")
         tar = ["tar", "--sort=name", "--owner=0", "--group=0", "--numeric-owner", f"--mtime=@{epoch}"]
-        run(*tar, "-czf", portable, "-C", exe.parent, "shiguang", "-C", license_file.parent, "LICENSE")
+        run(*tar, "-czf", portable, "-C", exe.parent, "shiguang", "-C", license_file.parent, "LICENSE",
+            "-C", identity.parent, identity.name)
         info = ["pkgname = shiguang", "pkgbase = shiguang", f"pkgver = {v}-1",
                 "pkgdesc = Shiguang region screenshot for Hyprland", "arch = x86_64",
                 "license = MIT", f"builddate = {epoch}", "packager = ToolDream",
-                f"size = {exe.stat().st_size + license_file.stat().st_size}",
+                f"size = {sum(p.stat().st_size for p in (exe, license_file, identity))}",
                 *("depend = " + dep for dep in ARCH_DEPS)]
         (stage / ".PKGINFO").write_text("\n".join(info) + "\n")
         run(*tar, "--zstd", "-cf", arch, "-C", stage, ".PKGINFO", "usr")

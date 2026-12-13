@@ -31,14 +31,27 @@
 
 1. `ubuntu-24.04` 使用 GTK 4.14、Wayland 1.22、固定的 Nim 2.2.6（本地源码构建允许更高版本）和 Leaf `dda15b4de1a082fdeecf6ea3d120ed0d130b5613`。只缓存 APT 下载的依赖包，不缓存编译目录、分发产物或密钥。
 2. `scripts/build_linux.sh --test` 验证私有 Wayland 共享内存取屏、选区标注、保存和复制导出；另跑发布状态机、构件异常、临时测试签名与 Windows 更新客户端解包回归。不访问桌面。
-3. `scripts/build_linux.sh` 生成唯一 ELF，`python3 -B scripts/package_linux.py` 将其打成 `.tar.gz`、pacman `.pkg.tar.zst` 和 `.deb`。逐包解开比对字节与执行位，检查架构、动态库、版本与依赖；用 dpkg-deb、APT 模拟安装和独立 Arch 容器内的 pacman 真实安装及 `ldd -r` 检查。
+3. `scripts/build_linux.sh` 生成唯一 ELF，`python3 -B scripts/package_linux.py` 将其打成 `.tar.gz`、pacman `.pkg.tar.zst` 和 `.deb`。`python3 -B tests/linux_packages_test.py` 从三包读回同一可执行文件、版本、提交及程序摘要，验证执行位。打包检查架构、动态库和依赖，CI 另用 dpkg-deb、APT 模拟安装以及独立 Arch 容器中的 pacman 安装、重装和 `ldd -r` 检查。
 4. `shiguang-linux-x86_64` 构件保留 14 天；`linux.sha256` 绑定仓库、源码提交、tag、第一父链序号、运行 ID 和三个包的 SHA-256。发布时从同一 run 下载两平台构件。联合签名前，要求 Windows `BUILD-MANIFEST.json` 的 `run` 和 `RUN_URL` 都等于由可信仓库与当前 `GITHUB_RUN_ID` 组成的运行链接。以 Linux 构建 job 输出独立核对清单摘要，重算固定集合中的全部哈希，再用单独的 `shiguang-linux/1` 域签署与 Windows 相同的源码身份及 Linux 文件清单。Windows 更新记录与 ZIP 格式不变，Linux 不接入客户端更新。
+
+## 发布文件
+
+开发版、正式版和 Actions 构件内使用相同的包文件名，发布说明在 SHA-256 清单前列出选择方法、版本、提交和运行链接：
+
+- Windows x64：`shiguang-windows-x64.zip`。
+- Omarchy / Arch x64：`shiguang-omarchy-arch-x64.pkg.tar.zst`。
+- Ubuntu / Debian x64：`shiguang-ubuntu-debian-x64.deb`。
+- Linux x64 便携版：`shiguang-linux-x64.tar.gz`。
+
+“构建运行”指向所展示版本的 Windows ZIP 中经签名验证的构建记录，而不是接手发布的运行。同提交复用 ZIP 时保留原运行链接；旧包缺少可信的本仓库 Actions 链接时省略这一行。
+
+文件名不再代表版本。三种 Linux 包都带 `BUILD-MANIFEST.json`；内部开发版本仍为 `0.r<第一父链序号>.g<提交前 12 位>`，正式版去掉 tag 的 `v`，pacman 和 Debian 包修订号仍为 `1`。旧 v1 签名只接受与该记录版本精确对应的整组历史长名，不能混用。旧正式发布只读核验，不补传或改名。
 
 ## 开发版预发布
 
-`main` 的新流水线交付后，开发版只使用一个预发布 **`dev-latest`**，固定下载资产名
-`shiguang-windows-x64.zip`。开发构建身份仍显示 `dev-<提交前 12 位>`；固定机器 tag 不是版本号。
-Linux 三包使用含版本号的文件名。签名清单随当前、待切换和待清理记录分别保存；先上传并逐件下载验哈希，再切换 Windows 和发布说明。说明列出当前四个包的 SHA-256，确认回读成功才清理上一批。旧的仅 Windows 的 `dev-latest` 可在同一提交补入 Linux，不替换已签 ZIP。上传中断后只续传受签名约束的文件、清理已核实的占位或旧资产；未知文件、内容不符或缺少当前包会阻止发布。
+`main` 只维护一个预发布 **`dev-latest`**。开发构建身份仍显示 `dev-<提交前 12 位>`；固定机器 tag 不是版本号。旧的仅 Windows 或带 Linux 长名的 `dev-latest` 沿用原 Release ID。迁移时旧长名资产保留到新签名和四个固定名都回读成功；同提交迁移不替换已签 ZIP。
+
+当前、待切换和待清理记录分别保存签名。Linux 临时名在固定名后加 `.staged` 或 `.previous`，Windows 沿用 `-staged.zip`、`-previous.zip`。先上传并逐件核验暂存包，依次切换 Linux，最后切换 Windows。相同摘要的同名资产原地复用，不进入备份清理。稳定状态只保留四个分发文件。
 
 跨提交的发布 job 串行。切换固定名、推进机器 tag 和提交发布说明前，复核远端 Release、完整资产集合、ID、状态和下载内容。遇到漂移就停止，不删除未知资产。两种发布重跑时，若当前已有 Linux 签名记录，还要逐文件比对公开说明中的 SHA-256 清单；不一致则只报错，不自动改写。
 同提交重跑保留已校验的发布。机器 tag 只允许快进，不接管未知 tag/Release，也不移动正式 tag。
@@ -50,7 +63,7 @@ Linux 三包使用含版本号的文件名。签名清单随当前、待切换�
 将新包改为固定下载名、快进机器 tag，最后写入当前签名。读回确认后才删除旧备份。暂存/备份只为切换，
 不是历史版本资产。GitHub 的这些操作**不原子**：切换时固定下载名可能短暂不存在，或下载包与旧签名不匹配。
 客户端遇到不一致就拒绝安装；上一包在备份名下保留。中断后的重跑依据已签 pending 状态和实际资产归属继续；
-遇到更新的 main 且 tag 尚未快进时，先恢复旧固定资产；已快进则完成签名提交再发布更新版本，不回移 tag。
+遇到更新的 main 且 tag 尚未快进时，先逆序恢复全部旧固定资产，再清理已核实的暂存包；已快进则完成签名提交再发布更新版本，不回移 tag。
 无法证明签名、资产或 tag 归属时停住并保留现场，不删除未知内容。
 
 旧流水线与远端下载不会因本地代码改变；只有部署并成功原地迁移后才启用固定下载。
@@ -62,7 +75,7 @@ Linux 三包使用含版本号的文件名。签名清单随当前、待切换�
 
 1. 在不可见的 draft 中保存两份签名记录，上传 Windows ZIP 和三个 Linux 包；中断后只补缺失项。
 2. 用 REST 接口核对完整资产集合，按数值 ID 逐件下载核对大小和签名清单中的 SHA-256，重新验签 ZIP，回读 draft 说明。
-3. 按完整 ref（`refs/tags/...`）重新解析远端 tag，要求仍指向本次构建的提交且 ref 对象未被替换，然后才公开。
+3. 按完整 ref（`refs/tags/...`）重新解析远端 tag，要求仍指向本次构建的提交且 ref 对象未被替换，然后再核对完整资产列表，确认与实下载的 ID、大小、状态和可用摘要一致才公开；公开后再次回读。
 
 **恢复正式 draft：只重跑原 run 的发布 job `publish-release`，复用原 Windows 和 Linux 构件。** 不要重跑全部构建；即使源码提交不变，重建也可能改变包内构建时间等内容，导致已有 draft 无法通过不可变校验。原构件过期或内容不符时保留 draft，停止自动发布。
 

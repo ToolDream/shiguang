@@ -51,9 +51,15 @@ Windows 截图功能：
 
 [滚动开发版 dev-latest](https://github.com/ToolDream/shiguang/releases/tag/dev-latest) · [正式版及历史发布](https://github.com/ToolDream/shiguang/releases)
 
-新流水线成功发布后，在 Release 的 **Assets** 下载，按发布说明核对文件名和 SHA-256。旧版本可能只有 Windows 包。
+在 Release 的 **Assets** 里按系统选一个包，核对发布说明中的版本、提交和 SHA-256。新流水线的开发版、正式版和 Actions 构件内使用以下文件名；旧发布可能仍带版本号或只有 Windows 包。
 
-- Windows x64：`shiguang-windows-x64.zip`，完整解压后运行。
-- Linux x86_64：Omarchy / Arch 选 `.pkg.tar.zst`，Debian / Ubuntu 选 `.deb`，免安装选 `.tar.gz`。[安装、校验和桌面要求](docs/linux.md#下载与安装)。Linux 仅手动更新。
+| 系统 | 下载文件 |
+| --- | --- |
+| Windows x64（完整解压） | `shiguang-windows-x64.zip` |
+| Omarchy / Arch x64 | `shiguang-omarchy-arch-x64.pkg.tar.zst` |
+| Ubuntu / Debian x64 | `shiguang-ubuntu-debian-x64.deb` |
+| Linux x64 便携版 | `shiguang-linux-x64.tar.gz` |
+
+Linux 需 GTK 4.14+ 和支持共享内存取屏的 Wayland 合成器（如 Hyprland），仅手动更新。详见[安装、校验和桌面要求](docs/linux.md#下载与安装)。
 
 [使用指南](docs/usage.md) · [环境与构建](docs/build.md) · [测试与验收](docs/testing.md) · [构建与发布流水线](docs/release.md) · [MIT 许可证](LICENSE)

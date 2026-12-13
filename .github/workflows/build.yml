@@ -503,17 +503,21 @@ jobs:
         run: |
           bash scripts/build_linux.sh
           python3 -B scripts/package_linux.py
+          python3 -B tests/linux_packages_test.py
           cd dist/linux
           sha256sum -c linux.sha256
           echo "manifest=$(sha256sum linux.sha256 | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
-          sudo apt-get install --simulate ./*.deb
+          sudo apt-get install --simulate ./shiguang-ubuntu-debian-x64.deb
 
       - name: 在独立 Arch 中用 pacman 安装并检查运行库
         run: |
           docker run --rm -v "$PWD/dist/linux:/dist:ro" archlinux:latest \
             bash -ec 'pacman -Syu --noconfirm
-              pacman -Qip /dist/*.pkg.tar.zst
-              pacman -U --noconfirm /dist/*.pkg.tar.zst
+              package=/dist/shiguang-omarchy-arch-x64.pkg.tar.zst
+              pacman -Qip "$package"
+              pacman -U --noconfirm "$package"
+              pacman -U --noconfirm "$package"
+              test -s /usr/share/shiguang/BUILD-MANIFEST.json
               test -x /usr/bin/shiguang
               ldd -r /usr/bin/shiguang >/tmp/libs 2>&1
               cat /tmp/libs

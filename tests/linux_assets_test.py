@@ -1,4 +1,5 @@
 """Offline checks for the build-to-release boundary; no GitHub or release key."""
+import base64
 import hashlib
 import json
 import subprocess
@@ -15,6 +16,8 @@ from update_release import FILES, MANIFEST, REPO, seal, write_zip
 
 SHA = "1" * 40
 DEV = "dev-latest"
+FIXED_LINUX = {"shiguang-linux-x64.tar.gz", "shiguang-omarchy-arch-x64.pkg.tar.zst",
+               "shiguang-ubuntu-debian-x64.deb"}
 
 
 class LinuxAssetsTests(unittest.TestCase):
@@ -28,9 +31,7 @@ class LinuxAssetsTests(unittest.TestCase):
             def verify(commit=SHA, tag=DEV, run="123", expected=fingerprint):
                 return check_dist(root, commit, tag, 17, run, expected)
             self.assertEqual(verify(), files)
-            self.assertEqual(set(files), {"shiguang-0.r17.g111111111111-linux-x86_64.tar.gz",
-                                          "shiguang-0.r17.g111111111111-1-x86_64.pkg.tar.zst",
-                                          "shiguang_0.r17.g111111111111-1_amd64.deb"})
+            self.assertEqual(set(files), FIXED_LINUX)
             for args in (dict(commit=SHA[:-1] + "2"), dict(tag="v1.2.3"),
                          dict(run="124"), dict(expected="0"*64)):
                 with self.assertRaises((ValueError, OSError)):
@@ -97,10 +98,32 @@ class LinuxAssetsTests(unittest.TestCase):
         openssl.assert_not_called()
 
     @patch("linux_assets.check_signature")
+    def test_only_exact_old_v1_names_can_be_read_but_not_newly_signed(self, verify):
+        for tag, v in ((DEV, "0.r17.g111111111111"), ("v1.2.3", "1.2.3")):
+            build = dict(commit=SHA, tag=tag, order=17)
+            old = {f"shiguang-{v}-linux-x86_64.tar.gz": "a"*64,
+                   f"shiguang-{v}-1-x86_64.pkg.tar.zst": "b"*64,
+                   f"shiguang_{v}-1_amd64.deb": "c"*64}
+            def note(files):
+                raw = json.dumps(["shiguang-linux/1", REPO, SHA, tag, 17, files],
+                                 sort_keys=True, separators=(",", ":")).encode()
+                return "<!-- shiguang-linux-v1 " + base64.b64encode(raw).decode() + " " + "1"*128 + " -->"
+            attach(build, note(old), "public")
+            self.assertEqual(build["linux"], old)
+            with self.assertRaises(ValueError):
+                signed_note(build, old, lambda _: "1"*128)
+            for name in ["shiguang-linux-x64.tar.gz", "shiguang-9.9.9-linux-x86_64.tar.gz", "other"]:
+                mixed = old.copy()
+                mixed[name] = mixed.pop(next(iter(old)))
+                with self.assertRaises(ValueError):
+                    attach(build.copy(), note(mixed), "public")
+        self.assertTrue(verify.called)
+
+    @patch("linux_assets.check_signature")
     def test_linux_signature_cannot_authorize_other_names_or_build(self, check):
         build = dict(commit=SHA, tag="v1.2.3", order=17)
         files = {n: "a"*64 for n in names(SHA, "v1.2.3", 17)}
-        self.assertIn("shiguang_1.2.3-1_amd64.deb", files)
+        self.assertEqual(set(files), FIXED_LINUX)
         note = signed_note(build, files, lambda _: "b"*128)
         old = build.copy()
         attach(old, note, "public")

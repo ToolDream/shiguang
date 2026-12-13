@@ -4,7 +4,7 @@
 
 ## 下载与安装
 
-新流水线发布后，从 [dev-latest](https://github.com/ToolDream/shiguang/releases/tag/dev-latest) 或[正式 Release](https://github.com/ToolDream/shiguang/releases) 下载。仅支持 **Linux x86_64**；历史发布不补包。认准说明中当前提交对应的完整文件名和 SHA-256，滚动切换期间 Assets 可能同时列出两批包。若缺失或哈希不符，刷新发布页后重试，不要安装。Actions 的 `shiguang-linux-x86_64` 构件解压后可在原目录执行 `sha256sum -c linux.sha256` 校验全部三包。
+新流水线发布后，从 [dev-latest](https://github.com/ToolDream/shiguang/releases/tag/dev-latest) 或[正式 Release](https://github.com/ToolDream/shiguang/releases) 下载。仅支持 **Linux x86_64**；历史发布不补包。新版本的三种包使用固定文件名，旧发布可能带版本号。认准说明中当前提交对应的完整文件名和 SHA-256，滚动切换时不要下载以 `.staged` 或 `.previous` 结尾的文件。若缺失或哈希不符，刷新发布页后重试，不要安装。Actions 的 `shiguang-linux-x86_64` 构件解压后可在原目录执行 `sha256sum -c linux.sha256` 校验全部三包。
 
 包格式不代表桌面兼容性。运行需要 GTK **4.14+**（含 Wayland 后端）、glibc **2.35+** 和支持下述共享内存取屏协议的 Hyprland 会话。打包基线为 Ubuntu 24.04；Debian 12、Ubuntu 22.04 的默认 GTK 太旧。普通 GNOME、KDE 或 X11 会话不能靠安装依赖获得这套取屏协议。中文显示还需中文字体。
 
@@ -14,16 +14,18 @@
 sha256sum 包文件名
 
 # Omarchy / Arch
-sudo pacman -U ./shiguang-*-x86_64.pkg.tar.zst
+sudo pacman -U ./shiguang-omarchy-arch-x64.pkg.tar.zst
 # Debian / Ubuntu：由 APT 解析本地包依赖
-sudo apt install ./shiguang_*_amd64.deb
+sudo apt install ./shiguang-ubuntu-debian-x64.deb
 # 免安装：不附带系统库，先用 ldd 排查缺库
-tar -xzf ./shiguang-*-linux-x86_64.tar.gz
+tar -xzf ./shiguang-linux-x64.tar.gz
 ldd -r ./shiguang
 ./shiguang
 ```
 
-包管理器安装到 `/usr/bin/shiguang`，下文构建路径替换为 `shiguang` 即可。Linux 没有内置更新，也未添加软件源；更新时重新下载、核验并安装。开发包版本为 `0.r<源码序号>.g<短提交>`，正式包去掉 tag 的 `v`，包修订号为 `1`；切换通道前请核实包管理器的版本提示。
+新包内的 `BUILD-MANIFEST.json` 记录版本、完整源码提交和程序 SHA-256。便携版解压到空目录后查看同级文件；包管理器安装后查看 `/usr/share/shiguang/BUILD-MANIFEST.json`，程序位于 `/usr/bin/shiguang`，下文构建路径替换为 `shiguang` 即可。
+
+Linux 没有内置更新，也未添加软件源；更新时重新下载、核验并安装。开发包版本为 `0.r<源码序号>.g<短提交>`，正式包去掉 tag 的 `v`，包修订号为 `1`；切换通道前请核实包管理器的版本提示。
 
 ## 构建
 

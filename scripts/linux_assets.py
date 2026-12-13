@@ -7,6 +7,10 @@ from update_release import DEV_TAG, REPO, SEMVER, SHA, ZIP_LIMIT, check_signatur
 
 LINUX = "<!-- shiguang-linux-v1 "
 SUMS = "linux.sha256"
+PORTABLE = "shiguang-linux-x64.tar.gz"
+ARCH = "shiguang-omarchy-arch-x64.pkg.tar.zst"
+DEB = "shiguang-ubuntu-debian-x64.deb"
+FIXED_LINUX = (PORTABLE, ARCH, DEB)
 
 
 def version(commit, tag, order):
@@ -19,6 +23,11 @@ def version(commit, tag, order):
 
 
 def names(commit, tag, order):
+    version(commit, tag, order)  # Validate the identity even though names no longer encode it.
+    return FIXED_LINUX
+
+
+def legacy_names(commit, tag, order):
     v = version(commit, tag, order)
     return (f"shiguang-{v}-linux-x86_64.tar.gz", f"shiguang-{v}-1-x86_64.pkg.tar.zst",
             f"shiguang_{v}-1_amd64.deb")
@@ -51,8 +60,10 @@ def check_dist(root, commit, tag, order, run, expected):
     return files
 
 
-def payload(build, files):
-    require(set(files) == set(names(build["commit"], build["tag"], build["order"])) and
+def payload(build, files, *, reading=False):
+    identity = build["commit"], build["tag"], build["order"]
+    require(isinstance(files, dict) and
+            (set(files) == set(names(*identity)) or (reading and set(files) == set(legacy_names(*identity)))) and
             all(re.fullmatch("[0-9a-f]{64}", sha) for sha in files.values()),
             "invalid Linux package inventory")
     return json.dumps(["shiguang-linux/1", REPO, build["commit"], build["tag"], build["order"], files],
@@ -71,5 +82,5 @@ def attach(build, note, public):
     data = base64.b64decode(encoded, validate=True)
     check_signature(public, data, signature)
     files = json.loads(data)[-1]
-    require(data == payload(build, files), "Linux record does not match Windows build")
+    require(data == payload(build, files, reading=True), "Linux record does not match Windows build")
     build.update(linux=files, linux_note=note)

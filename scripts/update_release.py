@@ -177,6 +177,10 @@ def verify_final(path, public, note, expected_tag=None):
     require(inventory == body_bytes(["shiguang-inventory/1", *r["identity"], *entries(payload)]),
             "embedded signed inventory disagrees with ZIP")
     check_signature(public, inventory, proof)
+    # The run belongs to these signed bytes, not to the process resuming publication.
+    run = json.loads(payload[MANIFEST]).get("run")
+    if isinstance(run, str) and re.fullmatch(rf"https://github\.com/{REPO}/actions/runs/[1-9][0-9]*", run):
+        r["run"] = run
     return r
 
 

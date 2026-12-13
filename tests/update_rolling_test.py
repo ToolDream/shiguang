@@ -1,4 +1,8 @@
 """Offline rolling publication fault cases; no gh or remote writes."""
+import base64
+import copy
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import sys
 from zipfile import ZipFile
@@ -7,9 +11,10 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from update_rolling import publish, FIXED, BACKUP, STAGED
-from update_publish import DEV_TAG, LEGACY, NOTE, Rolling, formal
+from update_publish import DEV_TAG, LEGACY, NOTE, OWNER, Rolling, checksums, download_notes, formal
+from update_release import FILES, MANIFEST, REPO, digest, openssl, seal, verify_final, write_zip
 from update_publish import legacy_record, select_development, verify_legacy_asset
-from linux_assets import names, signed_note
+from linux_assets import LINUX, names, signed_note
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -64,6 +69,118 @@ def bundle(n):
     return dict(build(n), linux={f"package-{n}.{suffix}": str(n)*64
                                  for suffix in ("tar.gz", "pkg.tar.zst", "deb")},
                 linux_dir=Path("."))
+
+
+PORTABLE = "shiguang-linux-x64.tar.gz"
+ARCH = "shiguang-omarchy-arch-x64.pkg.tar.zst"
+DEB = "shiguang-ubuntu-debian-x64.deb"
+
+
+def fixed_bundle(n):
+    return dict(build(n), linux={name: str(n)*64 for name in (PORTABLE, ARCH, DEB)}, linux_dir=Path("."))
+
+
+def long_bundle(n):
+    version = f"0.r{n}.g{str(n)*12}"
+    return dict(build(n), linux={f"shiguang-{version}-linux-x86_64.tar.gz": "a"*64,
+                                 f"shiguang-{version}-1-x86_64.pkg.tar.zst": "b"*64,
+                                 f"shiguang_{version}-1_amd64.deb": "c"*64}, linux_dir=Path("."))
+
+
+class FixedAssetTests(unittest.TestCase):
+    def stable(self, r, build):
+        self.assertEqual(r.assets, {FIXED: build["digest"], **build["linux"]})
+        self.assertEqual(r.ref, build["commit"])
+        self.assertIsNone(r.pending)
+        self.assertIsNone(r.retired)
+
+    def test_migrate_and_publish_two_more_fixed_versions(self):
+        r = Fake()
+        for new in (long_bundle(1), fixed_bundle(1), fixed_bundle(2), fixed_bundle(3)):
+            r.main = new["commit"]
+            publish(r, new)
+            self.stable(r, new)
+            publish(r, dict(new, digest="resealed"))
+            self.stable(r, new)
+
+    def test_every_interrupted_write_resumes_or_moves_to_newer_main(self):
+        # Replay the remote effects of every lost reply, including partial rollback and cleanup.
+        def interrupt(r, target, stop):
+            r.main = target["commit"]
+            writes = []
+            def call(op):
+                def wrapped(*args):
+                    getattr(Fake, op)(r, *args)
+                    writes.append((op, args))
+                    if len(writes) == stop:
+                        raise IOError("reply lost")
+                return wrapped
+            ops = ("upload", "rename", "delete", "set_notes", "move_ref")
+            with patch.multiple(r, **{op: call(op) for op in ops}):
+                try:
+                    publish(r, target)
+                except IOError:
+                    pass
+            return writes
+
+        same = fixed_bundle(2)
+        same["linux"][PORTABLE] = fixed_bundle(1)["linux"][PORTABLE]
+        for prev, new in [(long_bundle(1), fixed_bundle(2)), (long_bundle(1), fixed_bundle(1)),
+                          (fixed_bundle(1), fixed_bundle(2)), (fixed_bundle(1), same)]:
+            base = Fake()
+            base.current, base.ref = prev, prev["commit"]
+            base.assets = {FIXED: prev["digest"], **prev["linux"]}
+            ops = interrupt(copy.deepcopy(base), new, None)
+            if new is same:
+                self.assertFalse(any(PORTABLE in args for op, args in ops if op in ("rename", "delete")))
+            for step in range(1, len(ops) + 1):
+                lost = copy.deepcopy(base)
+                interrupt(lost, new, step)
+                for target in (new, fixed_bundle(3)):
+                    with self.subTest(step=step, operation=ops[step-1][0], order=target["order"]):
+                        retry = copy.deepcopy(lost)
+                        retry.main = target["commit"]
+                        publish(retry, target)
+                        self.stable(retry, target)
+                if prev == fixed_bundle(1) and new is not same and lost.assets.get(DEB) == "2"*64 and lost.ref == prev["commit"]:
+                    for rollback_step in range(1, len(interrupt(copy.deepcopy(lost), fixed_bundle(3), None))+1):
+                        retry = copy.deepcopy(lost)
+                        interrupt(retry, fixed_bundle(3), rollback_step)
+                        publish(retry, fixed_bundle(3))
+                        self.stable(retry, fixed_bundle(3))
+
+    def test_final_readback_detects_drift_during_retirement_note_cleanup(self):
+        class Drift(Fake):
+            def set_notes(self, current, pending, retired=None):
+                clearing = self.retired and not retired
+                super().set_notes(current, pending, retired)
+                if clearing:
+                    self.assets["outside.deb"] = "untouched"
+
+            def confirm_current(self):
+                if "outside.deb" in self.assets:
+                    raise ValueError("extra asset on final readback")
+                super().confirm_current()
+
+        r = Drift()
+        r.main = build(1)["commit"]
+        publish(r, fixed_bundle(1))
+        r.main = build(2)["commit"]
+        with self.assertRaises(ValueError):
+            publish(r, fixed_bundle(2))
+        self.assertEqual(r.assets["outside.deb"], "untouched")
+
+    def test_corrupt_or_unowned_staging_and_backup_are_never_deleted(self):
+        prev, new = fixed_bundle(1), fixed_bundle(2)
+        for name in (DEB, DEB + ".staged", DEB + ".previous", "outside.deb"):
+            r = Fake()
+            r.current, r.pending = prev, new
+            r.ref, r.main = prev["commit"], build(3)["commit"]
+            r.assets = {FIXED: prev["digest"], **prev["linux"], name: "unknown"}
+            before = copy.deepcopy(vars(r))
+            with self.assertRaises(ValueError):
+                publish(r, fixed_bundle(3))
+            self.assertEqual(vars(r), before)
 
 
 class LinuxRollingTests(unittest.TestCase):
@@ -295,10 +412,11 @@ class AssetDriftTests(unittest.TestCase):
     def test_upload_rejects_unexpected_neighbor_before_switch(self, download, read, upload):
         r = Rolling.__new__(Rolling)
         r.pending = signed_bundle(1)
-        name = next(iter(r.pending["linux"]))
+        package = next(iter(r.pending["linux"]))
+        name = package + ".staged"
         r.item, r.assets, r.meta = {"id": 1}, {}, {}
         read.return_value = {name: dict(id=10), "outside.deb": dict(id=20)}
-        download.return_value = r.pending["linux"][name]
+        download.return_value = r.pending["linux"][package]
         with TemporaryDirectory() as temp:
             r.work = Path(temp)
             source = r.work / "source"
@@ -353,6 +471,116 @@ class AssetDriftTests(unittest.TestCase):
                 self.assertEqual(writes, {"upload": [], "rename": ["rename"], "ref": ["rename", "ref"]}[phase])
 
 
+def check_guide(test, body):
+    visible = body.split("SHA-256")[0]
+    for token in ("Windows", "Omarchy", "Arch", "Debian", "Ubuntu", "GTK", "4.14", "Wayland",
+                  "取屏", "便携", FIXED, PORTABLE, ARCH, DEB):
+        test.assertIn(token, visible)
+
+
+RUNS = f"https://github.com/{REPO}/actions/runs/"
+
+
+class RunOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        # Ephemeral test-only signer, never the repository signing configuration.
+        key = openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:prime256v1")
+        self.public = openssl("pkey", "-pubout", "-outform", "DER", data=key)[-64:].hex()
+        self.enterContext(patch.dict("os.environ", SG_UPDATE_SIGNING_KEY=key.decode(),
+                                     SG_UPDATE_PUBLIC_KEY=self.public, RUN_URL=RUNS + "999"))
+
+    def signed(self, n, run):
+        commit = digest(str(n).encode())[:40]
+        tag = "dev-" + commit[:12]
+        manifest = dict(repo=REPO, commit=commit, target="x86_64-w64-mingw32",
+                        update_order=str(n), update_tag=tag, update_public_key=self.public)
+        if run is not None:
+            manifest["run"] = run
+        raw, path = self.root / f"raw-{n}", self.root / f"signed-{n}"
+        payload = dict.fromkeys(FILES, b"fixture")
+        payload[MANIFEST] = json.dumps(manifest).encode()
+        write_zip(payload, raw)
+        with redirect_stdout(StringIO()) as out:
+            seal(SimpleNamespace(zip=raw, output=path, mode="dev", repo=REPO,
+                                 commit=commit, tag=tag, order=str(n), linux_dir=None))
+        return dict(verify_final(path, self.public, out.getvalue().strip(), DEV_TAG), path=path)
+
+    def test_missing_or_untrusted_manifest_run_never_uses_publisher_run(self):
+        invalid = (None, 26, RUNS + "0", RUNS + "026", RUNS + "26?x", RUNS + "26\n",
+                   RUNS.replace(REPO, "other/repo") + "26", RUNS.replace("github.com", "githubXcom") + "26")
+        for n, bad in enumerate(invalid, 1):
+            with self.subTest(run=bad):
+                self.assertNotIn("构建运行", "\n".join(download_notes(self.signed(n, bad), DEV_TAG)))
+
+    def test_retry_uses_the_run_of_the_zip_actually_promoted(self):
+        for staged in (True, False):
+            with self.subTest(staged=staged):
+                r = Fake()
+                r.pending = build(1)
+                r.main = r.pending["commit"]
+                retry = dict(build(1), run=RUNS + "27")
+                if staged:
+                    r.assets[STAGED] = r.pending["digest"]
+                    r.pending["run"] = RUNS + "26"
+                    retry["digest"] = "resealed"
+                publish(r, retry)
+                self.assertEqual(r.current["run"], RUNS + ("26" if staged else "27"))
+
+    def test_same_commit_linux_migration_keeps_run_of_reused_windows_zip(self):
+        r = Fake()
+        r.main = build(1)["commit"]
+        publish(r, dict(build(1), run=RUNS+"26"))
+        publish(r, dict(fixed_bundle(1), digest="resealed", run=RUNS+"27"))
+        self.assertEqual(r.current["run"], RUNS+"26")
+
+    @patch("update_publish.gh")
+    @patch("update_publish.api")
+    @patch("update_publish.read_assets")
+    @patch("update_publish.tag_ref")
+    @patch("update_publish.scan_releases")
+    def test_pending_and_next_main_cleanup_link_the_displayed_signed_zip(self, scan, tag, read, api, gh):
+        old, candidate, latest = [self.signed(n, RUNS+str(n)) for n in (26, 27, 28)]
+        item = dict(id=81, tag_name=DEV_TAG, draft=False, prerelease=True,
+                    body=OWNER + "\n" + old["note"] + "\n- 构建运行：" + RUNS + "777")
+        scan.side_effect = lambda: [item.copy()]
+        def asset(build):
+            return dict(id=build["order"], size=build["size"], state="uploaded")
+        assets = {FIXED: asset(old)}
+        read.side_effect = lambda _: assets.copy()
+        data = {str(b["order"]): b["path"].read_bytes() for b in (old, candidate)}
+        gh.side_effect = lambda cmd, url, *args, stream: stream.write(data[url.split("/")[-1]])
+        notes = []
+        def endpoint(path, method="GET", fields=None):
+            if path == "releases/assets/26" and method == "DELETE":
+                del assets[BACKUP]
+                return
+            self.assertEqual(path, "releases/81")
+            if method == "PATCH":
+                item.update(fields)
+                notes.append(item["body"])
+                if len(notes) in (1, 3):
+                    raise IOError("lost notes reply")
+            return item.copy()
+        api.side_effect = endpoint
+        for active, incoming in ((old, candidate), (candidate, latest)):
+            tag.return_value = dict(type="commit", sha=active["commit"])
+            with patch.dict("os.environ", RUN_URL=RUNS+str(incoming["order"])):
+                r = Rolling(self.public, self.root)
+                r.main_head = lambda: incoming["commit"]
+                with self.assertRaises(IOError):
+                    publish(r, incoming)
+            # Simulate response loss after the tag move, before committing the pending notes.
+            if active is old:
+                assets[BACKUP], assets[FIXED] = assets[FIXED], asset(candidate)
+        self.assertEqual(len(notes), 3)
+        for body, shown in zip(notes, (old, candidate, candidate)):
+            with self.subTest(order=shown["order"]):
+                self.assertIn("- 源提交：" + shown["commit"], body)
+                self.assertEqual([s for s in body.splitlines() if s.startswith("- 构建运行")],
+                                 ["- 构建运行：" + RUNS + str(shown["order"])])
+
+
 class MigrationAdapterTests(unittest.TestCase):
     @patch.dict("os.environ", {"RUN_URL": "https://example.invalid/run"})
     @patch("linux_assets.check_signature")
@@ -376,6 +604,8 @@ class MigrationAdapterTests(unittest.TestCase):
             releases.return_value = [r.item]
             tag.return_value = dict(type="commit", sha=current["commit"])
             self.assertEqual(r.item["body"].count(NOTE), 1)
+            check_guide(self, r.item["body"])
+            self.assertIn("dev-" + current["commit"][:12], r.item["body"])
             for name in current["linux"]:
                 self.assertIn(name, r.item["body"])
             restored = Rolling("public", Path("."))
@@ -476,6 +706,41 @@ class ImmutableFormalTests(unittest.TestCase):
         self.assertFalse(api.called)
         self.assertFalse(gh.called)
 
+    @patch("linux_assets.check_signature")
+    @patch("update_publish.verify_formal_ref")
+    @patch("update_publish.releases")
+    @patch("update_publish.read_assets")
+    @patch("update_publish.record")
+    @patch("update_publish.download")
+    @patch("update_publish.verify_final")
+    @patch("update_publish.payload_matches", return_value=True)
+    @patch("update_publish.api")
+    @patch("update_publish.gh")
+    def test_historical_long_names_remain_readonly_but_must_match_signature(
+            self, gh, api, payload, verify, download, record, read, releases, ref, signature):
+        new = signed_bundle(2, "v1.2.3")
+        a = SimpleNamespace(version="v1.2.3", ref_object="abc", public="fixture",
+                            commit=new["commit"], raw=Path("unused.zip"))
+        old = {"shiguang-1.2.3-linux-x86_64.tar.gz": "a"*64,
+               "shiguang-1.2.3-1-x86_64.pkg.tar.zst": "b"*64, "shiguang_1.2.3-1_amd64.deb": "c"*64}
+        data = json.dumps(["shiguang-linux/1", "ToolDream/shiguang", a.commit, a.version, 2, old],
+                          sort_keys=True, separators=(",", ":")).encode()
+        note = LINUX + base64.b64encode(data).decode() + " " + "b"*128 + " -->"
+        body = "\n".join(["<!-- shiguang-formal-ref abc -->", new["note"], note,
+                          *checksums(dict(new, linux=old))])
+        releases.return_value = dict(id=20, prerelease=False, draft=False, body=body)
+        record.side_effect = lambda *args: dict(build(2), tag=a.version, note=new["note"])
+        read.return_value = {n: dict(state="uploaded", sha=h) for n, h in {FIXED: new["digest"], **old}.items()}
+        download.side_effect = lambda asset, path: asset["sha"]
+        with TemporaryDirectory() as work:
+            formal(a, new, Path(work))
+            read.return_value[next(iter(old))]["sha"] = "0"*64
+            with self.assertRaises(ValueError):
+                formal(a, new, Path(work))
+        api.assert_not_called()
+        gh.assert_not_called()
+
+
 class LinuxFormalTests(unittest.TestCase):
     @patch.dict("os.environ", {"RUN_URL": "https://example.invalid/run"})
     @patch("update_publish.releases", return_value=None)
@@ -540,6 +805,8 @@ class LinuxFormalTests(unittest.TestCase):
         a = SimpleNamespace(version="v1.2.3", ref_object="abc", public="key",
                             commit=new["commit"], raw=Path("unused.zip"))
         item, assets = {}, {}
+        new["run"] = RUNS + "123"
+        verify.return_value = dict(new)
         expected = {FIXED: new["digest"], **new["linux"]}
         def remote(path, method="GET", fields=None):
             if method == "POST":
@@ -565,6 +832,7 @@ class LinuxFormalTests(unittest.TestCase):
             with self.assertRaises(IOError):
                 formal(a, new, work)
             self.assertTrue(item["draft"])
+            self.assertIn("- 构建运行：" + RUNS + "123", item["body"])
             self.assertIn(new["linux_note"], item["body"])
             name = next(n for n in assets if n != FIXED)
             assets[name]["sha"] = "damaged"
@@ -574,6 +842,9 @@ class LinuxFormalTests(unittest.TestCase):
             assets[name]["sha"] = expected[name]
             formal(a, new, work)
             self.assertFalse(item["draft"])
+            check_guide(self, item["body"])
+            self.assertIn(a.version, item["body"])
+            self.assertIn("- 构建运行：" + RUNS + "123", item["body"])
             api.reset_mock()
             upload.reset_mock()
             formal(a, new, work)

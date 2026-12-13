@@ -44,6 +44,8 @@ when isMainModule:
   let labels = allocCStringArray(tips)
   var cols: cint
   let cell = start(output.cstring, labels, addr cols)
+  if cell < 0:
+    quit("拾光：当前会话不支持 Wayland 截图覆盖层（zwlr_layer_shell_v1）。", QuitFailure)
   if cell == 0:
     quit("拾光：无法冻结屏幕，请检查 Wayland 会话、显示器名称及合成器截屏权限。", QuitFailure)
   let code = run(toolbarApp(proc(id: int) = action(id.cint), cell.int, cols.int), @[])

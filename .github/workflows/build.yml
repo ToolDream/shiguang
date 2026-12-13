@@ -457,6 +457,7 @@ jobs:
       manifest: ${{ steps.pack.outputs.manifest }}
     env:
       LEAF_DIR: leaf
+      GTK_LAYER_SHELL_DIR: gtk4-layer-shell
     steps:
       - uses: actions/checkout@v4
         with:
@@ -468,6 +469,13 @@ jobs:
           repository: SatoriTours/Leaf
           ref: dda15b4de1a082fdeecf6ea3d120ed0d130b5613
           path: leaf
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: wmww/gtk4-layer-shell
+          ref: 1c963c51514581c41b9bdae08cdf69171265cdda # v1.3.0
+          path: gtk4-layer-shell
           persist-credentials: false
 
       - uses: jiro4989/setup-nim-action@v2
@@ -486,7 +494,8 @@ jobs:
           mkdir -p "$HOME/.cache/shiguang-apt/partial"
           sudo apt-get update
           sudo apt-get -o "Dir::Cache::archives=$HOME/.cache/shiguang-apt" install -y --no-install-recommends \
-            build-essential pkg-config libgtk-4-dev libwayland-dev libwayland-bin libssl-dev zstd xxd
+            build-essential pkg-config libgtk-4-dev libwayland-dev libwayland-bin libssl-dev zstd xxd \
+            wayland-protocols meson ninja-build
           pkg-config --modversion gtk4 wayland-client
 
       - name: 无桌面截图、复制与离线发布回归

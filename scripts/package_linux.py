@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from xml.etree import ElementTree
 
 from linux_assets import DEV_TAG, manifest, names, version
 from update_release import REPO, digest, require
@@ -29,6 +30,24 @@ def check_elf(path):
     require("not found" not in libs and "undefined symbol" not in libs and
             "libgtk-4.so.1" in libs and "libwayland-client.so.0" in libs,
             "unresolved Linux libraries or symbols")
+    require("libgtk4-layer-shell.so" not in libs, "release packages need a static gtk4-layer-shell")
+
+
+def licenses():
+    layer = Path(os.environ["GTK_LAYER_SHELL_DIR"])
+    protocols = Path(run("pkg-config", "--variable=pkgdatadir", "wayland-protocols"))
+    # The static shim incorporates libwayland code and generated protocol bindings.
+    wayland = Path("/usr/share/doc/libwayland-client0/copyright")
+    if not wayland.exists():
+        wayland = Path("/usr/share/licenses/wayland/COPYING")
+    notices = [Path("LICENSE").read_text(), Path("build/linux/Leaf-LICENSE").read_text(),
+               (layer / "LICENSE").read_text(), wayland.read_text()]
+    for xml in (layer / "protocol/wlr-layer-shell-unstable-v1.xml",
+                protocols / "stable/xdg-shell/xdg-shell.xml",
+                protocols / "staging/ext-session-lock/ext-session-lock-v1.xml",
+                Path("src/wlr-screencopy-unstable-v1.xml")):
+        notices.append(ElementTree.parse(xml).findtext("copyright").strip())
+    return "\n\n".join(notices) + "\n"
 
 
 def pack(root, binary, commit, tag, order, epoch, run_id):
@@ -45,7 +64,7 @@ def pack(root, binary, commit, tag, order, epoch, run_id):
         exe.parent.mkdir(parents=True)
         license_file.parent.mkdir(parents=True)
         shutil.copy(binary, exe)
-        shutil.copyfile("LICENSE", license_file)
+        license_file.write_text(licenses(), encoding="utf-8")
         identity = stage / "usr/share/shiguang/BUILD-MANIFEST.json"
         identity.parent.mkdir()
         identity.write_text(json.dumps(dict(repo=REPO, commit=commit, version=v, tag=tag,

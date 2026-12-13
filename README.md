@@ -10,7 +10,7 @@
 
 常驻 Windows 通知区域的截图工具：全局热键呼出，框选后就地标注，按 **Enter** 复制、**Ctrl + S** 另存 PNG。
 
-**Omarchy / Hyprland（Linux）** 提供[原生区域截图入口和快捷键示例](docs/linux.md)。拾光直接通过 Wayland 冻结一个显示器，在同一窗口框选、调整、标注，按 **Enter** 复制或 **Ctrl + S** 另存 PNG，不调用外部截图、标注或剪贴板程序。需 GTK 4.14+ 和支持共享内存取屏的 Wayland 合成器；一次截取一台未旋转的显示器，不支持跨屏拼接。下文托盘和默认全局热键仅适用于 Windows。
+**Omarchy / Hyprland（Linux）** 提供[原生区域截图入口和快捷键示例](docs/linux.md)。拾光直接通过 Wayland 冻结一个显示器，在覆盖层中框选、调整、标注，按 **Enter** 复制或 **Ctrl + S** 另存 PNG，不调用外部截图、标注或剪贴板程序。需 GTK 4.14+ 和同时支持共享内存取屏与 Layer Shell 的 Wayland 合成器；一次截取一台未旋转的显示器，不支持跨屏拼接。下文托盘和默认全局热键仅适用于 Windows。
 
 本次源码增加了可选的[跨设备共享](docs/sharing.md)：Windows 设置/托盘、Mac 菜单栏和手机应用中的「传输」都是原生入口。Win/Mac 电脑互传最终截图和复制的文件，Android/iOS 可在前台收取、导出，也可主动粘贴、选择或从其他应用导入图片和普通文件发给电脑。电脑复制文件只登记本机路径；双方在线后才打开源文件流式投递，已删除或移走就无法发送。没有稳定路径的截图和手机导入才保留副本。已配对局域网不设单文件大小上限，公网直连和中继仍限每项 32 MiB。首次默认关闭，无需扫码；平台打包和实机验证范围见指南。
 
@@ -60,6 +60,6 @@ Windows 截图功能：
 | Ubuntu / Debian x64 | `shiguang-ubuntu-debian-x64.deb` |
 | Linux x64 便携版 | `shiguang-linux-x64.tar.gz` |
 
-Linux 需 GTK 4.14+ 和支持共享内存取屏的 Wayland 合成器（如 Hyprland），仅手动更新。详见[安装、校验和桌面要求](docs/linux.md#下载与安装)。
+Linux 需 GTK 4.14+ 和同时支持共享内存取屏与 Layer Shell 的 Wayland 合成器（如 Hyprland），仅手动更新。详见[安装、校验和桌面要求](docs/linux.md#下载与安装)。
 
 [使用指南](docs/usage.md) · [环境与构建](docs/build.md) · [测试与验收](docs/testing.md) · [构建与发布流水线](docs/release.md) · [MIT 许可证](LICENSE)

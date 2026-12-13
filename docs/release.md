@@ -29,9 +29,9 @@
 
 ### Linux x86_64
 
-1. `ubuntu-24.04` 使用 GTK 4.14、Wayland 1.22、固定的 Nim 2.2.6（本地源码构建允许更高版本）和 Leaf `dda15b4de1a082fdeecf6ea3d120ed0d130b5613`。只缓存 APT 下载的依赖包，不缓存编译目录、分发产物或密钥。
-2. `scripts/build_linux.sh --test` 验证私有 Wayland 共享内存取屏、选区标注、保存和复制导出；另跑发布状态机、构件异常、临时测试签名与 Windows 更新客户端解包回归。不访问桌面。
-3. `scripts/build_linux.sh` 生成唯一 ELF，`python3 -B scripts/package_linux.py` 将其打成 `.tar.gz`、pacman `.pkg.tar.zst` 和 `.deb`。`python3 -B tests/linux_packages_test.py` 从三包读回同一可执行文件、版本、提交及程序摘要，验证执行位。打包检查架构、动态库和依赖，CI 另用 dpkg-deb、APT 模拟安装以及独立 Arch 容器中的 pacman 安装、重装和 `ldd -r` 检查。
+1. `ubuntu-24.04` 使用 GTK 4.14、Wayland 1.22、固定的 Nim 2.2.6（本地源码构建允许更高版本）和 Leaf `dda15b4de1a082fdeecf6ea3d120ed0d130b5613`。用 Meson 静态构建 [gtk4-layer-shell 1.3.0](https://github.com/wmww/gtk4-layer-shell/commit/1c963c51514581c41b9bdae08cdf69171265cdda)，不依赖 Ubuntu 24.04 未提供的运行包。只缓存 APT 下载的依赖包，不缓存编译目录、分发产物或密钥。
+2. `scripts/build_linux.sh --test` 验证私有 Wayland 共享内存取屏、Leaf 窗口的覆盖层协议与目标输出、选区标注、保存和复制导出；另跑发布状态机、构件异常、临时测试签名与 Windows 更新客户端解包回归。不访问桌面。
+3. `scripts/build_linux.sh` 生成唯一 ELF，`python3 -B scripts/package_linux.py` 将其打成 `.tar.gz`、pacman `.pkg.tar.zst` 和 `.deb`。`python3 -B tests/linux_packages_test.py` 从三包读回同一可执行文件、版本、提交及程序摘要，验证执行位、第三方许可与 Wayland 拦截符号导出。打包检查架构、动态库和依赖，CI 另用 dpkg-deb、APT 模拟安装以及独立 Arch 容器中的 pacman 安装、重装和 `ldd -r` 检查。
 4. `shiguang-linux-x86_64` 构件保留 14 天；`linux.sha256` 绑定仓库、源码提交、tag、第一父链序号、运行 ID 和三个包的 SHA-256。发布时从同一 run 下载两平台构件。联合签名前，要求 Windows `BUILD-MANIFEST.json` 的 `run` 和 `RUN_URL` 都等于由可信仓库与当前 `GITHUB_RUN_ID` 组成的运行链接。以 Linux 构建 job 输出独立核对清单摘要，重算固定集合中的全部哈希，再用单独的 `shiguang-linux/1` 域签署与 Windows 相同的源码身份及 Linux 文件清单。Windows 更新记录与 ZIP 格式不变，Linux 不接入客户端更新。
 
 ## 发布文件
@@ -118,7 +118,7 @@
 
 ## 校验已下载的包
 
-Linux：从 [dev-latest](https://github.com/ToolDream/shiguang/releases/tag/dev-latest) 或[正式发布](https://github.com/ToolDream/shiguang/releases) 下载后按[Linux 安装指南](linux.md#下载与安装)先核对发布说明里的 SHA-256。运行仍需 GTK 4.14+ 和支持共享内存取屏的 Wayland 合成器。
+Linux：从 [dev-latest](https://github.com/ToolDream/shiguang/releases/tag/dev-latest) 或[正式发布](https://github.com/ToolDream/shiguang/releases) 下载后按[Linux 安装指南](linux.md#下载与安装)先核对发布说明里的 SHA-256。运行仍需 GTK 4.14+ 和同时支持共享内存取屏与 Layer Shell 的 Wayland 合成器。
 
 Windows ZIP：以下命令在解压后的目录内执行：
 

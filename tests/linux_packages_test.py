@@ -17,6 +17,8 @@ def main():
     ref = os.environ.get("GITHUB_REF", "")
     version = ref[11:] if ref.startswith("refs/tags/v") else f"0.r{order}.g{commit[:12]}"
     binary = Path("build/shiguang").read_bytes()
+    leaf_license = output("git", "-C", os.environ.get("LEAF_DIR", "../leaf"), "show",
+                          "dda15b4de1a082fdeecf6ea3d120ed0d130b5613:LICENSE")
     for name in ("shiguang-linux-x64.tar.gz", "shiguang-omarchy-arch-x64.pkg.tar.zst",
                  "shiguang-ubuntu-debian-x64.deb"):
         package = Path("dist/linux") / name
@@ -33,6 +35,13 @@ def main():
             app = root / ("shiguang" if portable else "usr/bin/shiguang")
             info = (root if portable else root / "usr/share/shiguang") / "BUILD-MANIFEST.json"
             assert app.read_bytes() == binary and app.stat().st_mode & 0o777 == 0o755
+            licenses = root if portable else root / "usr/share/licenses/shiguang"
+            notice = (licenses / "LICENSE").read_text()
+            assert leaf_license in notice
+            assert "Sophie Winter" in notice and "Drew DeVault" in notice
+            symbols = output("nm", "-D", "--defined-only", app).splitlines()
+            exported = {line.split()[-1] for line in symbols}
+            assert {"wl_proxy_marshal_flags", "wl_proxy_marshal_array_flags", "wl_proxy_destroy"} <= exported
             build = json.loads(info.read_bytes())
             assert build["repo"] == "ToolDream/shiguang" and build["order"] == int(order)
             assert build["version"] == version and build["commit"] == commit

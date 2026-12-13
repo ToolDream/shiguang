@@ -1,6 +1,9 @@
 #include "screenshot_linux.h"
 #include "panel_linux.h"
 #include <gtk/gtk.h>
+#include <gdk/wayland/gdkwayland.h>
+#include <gtk4-layer-shell.h>
+#include <stdlib.h>
 #include <math.h>
 
 typedef struct {
@@ -374,11 +377,6 @@ static void mount(GtkWindow *window, GParamSpec *pspec, gpointer data) {
     g_object_ref(bar);
     gtk_window_set_child(window,NULL);
     sg_panel_style(GTK_WIDGET(window));
-    gtk_window_set_decorated(window,FALSE);
-    GdkRectangle geometry;
-    gdk_monitor_get_geometry(ui.monitor,&geometry);
-    gtk_window_set_default_size(window,geometry.width,geometry.height);
-    gtk_window_fullscreen_on_monitor(window,ui.monitor);
 
     GtkWidget *overlay = gtk_overlay_new();
     gtk_window_set_child(window,overlay);
@@ -429,15 +427,41 @@ static void mount(GtkWindow *window, GParamSpec *pspec, gpointer data) {
     gtk_window_set_focus(window,ui.view);
 }
 
+// Leaf intercepts close-request and destroys the window after its event loop.
+// Unmap synchronously so layer-shell's invalidate-after hook cannot move the
+// frozen frame to another output while Leaf is still unwinding.
+static gboolean hide_overlay(GtkWindow *window, gpointer data) {
+    gtk_widget_set_visible(GTK_WIDGET(window),FALSE);
+    return FALSE;
+}
+
 static void toplevel(GListModel *model, guint position, guint removed, guint added, gpointer data) {
     if (!added || ui.window) return;
     g_autoptr(GtkWindow) window = g_list_model_get_item(model,position);
+    // Set the surface role before Leaf can realize or present a tiled window.
+    gtk_layer_init_for_window(window);
+    if (!gtk_layer_is_layer_window(window) || !gdk_monitor_is_valid(ui.monitor)) {
+        g_printerr("拾光：无法初始化 Wayland 截图覆盖层。\n");
+        exit(EXIT_FAILURE);
+    }
+    gtk_layer_set_namespace(window,"shiguang-screenshot");
+    gtk_layer_set_respect_close(window,TRUE);
+    g_signal_connect(window,"close-request",G_CALLBACK(hide_overlay),NULL);
+    g_signal_connect_object(ui.monitor,"invalidate",G_CALLBACK(gtk_window_close),window,G_CONNECT_SWAPPED);
+    gtk_layer_set_monitor(window,ui.monitor);
+    gtk_layer_set_layer(window,GTK_LAYER_SHELL_LAYER_OVERLAY);
+    for (int edge=0; edge<GTK_LAYER_SHELL_EDGE_ENTRY_NUMBER; ++edge)
+        gtk_layer_set_anchor(window,edge,TRUE);
+    // -1 ignores existing panel reservations without reserving any space.
+    gtk_layer_set_exclusive_zone(window,-1);
+    gtk_layer_set_keyboard_mode(window,GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
     g_signal_connect(window,"notify::child",G_CALLBACK(mount),NULL);
 }
 
 int sg_start(const char *output, char **labels, int *cols) {
     if (!g_getenv("WAYLAND_DISPLAY") || !gtk_init_check()) return 0;
     GdkDisplay *display = gdk_display_get_default();
+    if (!GDK_IS_WAYLAND_DISPLAY(display) || !gtk_layer_is_supported()) return -1;
     GListModel *monitors = gdk_display_get_monitors(display);
     for (guint i=0; i<g_list_model_get_n_items(monitors); ++i) {
         g_autoptr(GdkMonitor) m = g_list_model_get_item(monitors,i);

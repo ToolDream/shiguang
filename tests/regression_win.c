@@ -181,6 +181,29 @@ static HWND WINAPI test_window_from_point(POINT p) {
     return force_hot_window ? force_hot_window : WindowFromPoint(p);
 }
 
+// Count only the application's requests, independently of stock BUTTON painting.
+static HWND hover_probe;
+static unsigned hover_tracks, hover_invalidates, hover_redraws;
+static BOOL test_track_mouse(TRACKMOUSEEVENT *track) {
+    if (hover_probe && track->hwndTrack == hover_probe) {
+        assert(track->dwFlags == TME_LEAVE);
+        ++hover_tracks;
+        return TRUE;
+    }
+    return TrackMouseEvent(track);
+}
+static BOOL test_invalidate(HWND w, const RECT *r, BOOL erase) {
+    if (hover_probe && w == hover_probe) {
+        assert(!erase);
+        ++hover_invalidates;
+    }
+    return InvalidateRect(w, r, erase);
+}
+static BOOL test_redraw(HWND w, const RECT *r, HRGN region, UINT flags) {
+    if (hover_probe && w == hover_probe) ++hover_redraws;
+    return RedrawWindow(w, r, region, flags);
+}
+
 static int glyph_pen_calls, glyph_blits, glyph_paths;
 static BOOL fail_glyph_pen, fail_glyph_path;
 static int WINAPI test_glyph_dib(HDC dst, int x, int y, DWORD w, DWORD h, int sx, int sy,
@@ -210,7 +233,13 @@ static void count_shared_snapshot(const Image *image) {
 #define publish_image count_copy
 #define save_png_dialog test_save_dialog
 #define RegSetKeyValueW test_persist
+#define TrackMouseEvent test_track_mouse
+#define InvalidateRect test_invalidate
+#define RedrawWindow test_redraw
 #include "../src/desktop_win.c"
+#undef RedrawWindow
+#undef InvalidateRect
+#undef TrackMouseEvent
 #undef RegSetKeyValueW
 #undef save_png_dialog
 #undef publish_image
@@ -1448,6 +1477,47 @@ static void assert_rendered_pixel_logged(const char *site, HWND control, int x, 
 
 #define assert_rendered_pixel(control, x, y, expected)     assert_rendered_pixel_logged(__FILE__ ":" SG_STR(__LINE__), (control), (x), (y), (expected))
 
+static void settings_hover_test(HWND button, unsigned changes) {
+    hover_tracks = hover_invalidates = hover_redraws = 0;
+    force_hot_window = hover_probe = button;
+    for (int pass = 1; pass <= 2; ++pass) {
+        for (int x = 0; x < 100; ++x)
+            SendMessageW(button, WM_MOUSEMOVE, 0, MAKELPARAM(1 + x % 10, 4));
+        assert(hover_tracks == (unsigned)pass);
+        assert(hover_invalidates == (2 * pass - 1) * changes);
+        SendMessageW(button, WM_MOUSELEAVE, 0, 0);
+        assert(hover_invalidates == 2 * pass * changes);
+        assert(hover_redraws == 0);
+    }
+    force_hot_window = hover_probe = NULL;
+}
+
+static void settings_button_draw_test(HWND button, int dpi) {
+    HDC probe = CreateCompatibleDC(NULL);
+    RECT bounds;
+    assert(probe && GetClientRect(button, &bounds));
+    BITMAPINFO info = bitmap_info(bounds.right, bounds.bottom);
+    void *bits;
+    HBITMAP dib = CreateDIBSection(probe, &info, DIB_RGB_COLORS, &bits, NULL, 0);
+    assert(dib);
+    HGDIOBJ old = SelectObject(probe, dib);
+    NMCUSTOMDRAW draw = {.hdr = {.hwndFrom = button, .code = NM_CUSTOMDRAW},
+        .dwDrawStage = CDDS_PREPAINT, .hdc = probe, .rc = bounds};
+    for (int fail = 0; fail <= 1; ++fail) {
+        assert(PatBlt(probe, 0, 0, bounds.right, bounds.bottom, BLACKNESS));
+        int before = blits;
+        fail_blit = fail;
+        assert(SendMessageW(GetParent(button), WM_NOTIFY, 0, (LPARAM)&draw) == CDRF_SKIPDEFAULT);
+        fail_blit = FALSE;
+        assert(blits == before + 1);
+        int at = MulDiv(10, dpi, 96);
+        assert(GetPixel(probe, at, at) == settings_colors.accent);
+    }
+    SelectObject(probe, old);
+    DeleteObject(dib);
+    DeleteDC(probe);
+}
+
 static void settings_nested_style_test(void) {
     const WNDCLASSW cls = {.lpfnWndProc = DefWindowProcW, .hInstance = instance,
                            .lpszClassName = L"Shiguang.Test.SettingsNested"};
@@ -1791,6 +1861,13 @@ static void settings_nested_style_test(void) {
     }
     assert_rendered_pixel(banner, MulDiv(10, dpi, 96), MulDiv(10, dpi, 96), settings_colors.banner);
     assert_rendered_pixel(restart, MulDiv(10, dpi, 96), MulDiv(10, dpi, 96), settings_colors.accent);
+    settings_button_draw_test(restart, dpi);
+    settings_hover_test(restart, 0);
+    settings_hover_test(channel, 1);
+    settings_hover_test(auto_dl, 0);
+    settings_colors = settings_palette(FALSE, TRUE);
+    settings_hover_test(restart, 1);
+    settings_colors = settings_palette(FALSE, FALSE);
 
     ShowWindow(window, SW_SHOWNOACTIVATE);
     SetActiveWindow(window);

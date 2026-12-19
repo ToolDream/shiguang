@@ -350,6 +350,12 @@ proc installSelectPopupCalls*(calls: var Win32Calls) =
       return basePen(dc, DWORD(mapped))
     basePen(dc, color)
 
+proc attachSettingsBackend*(native: Win32Backend, runtime: Runtime): auto =
+  result = native.attachWin32Backend(runtime)
+  # Native attachment has checked the initial tree and now validates changed
+  # hosts strictly. Retire our startup validator before processing events.
+  runtime.setValidator(nil)
+
 proc bindSettingsSafeTick*(window: Win32Host, native: Win32Backend, runtime: Runtime,
                            sync: ptr SettingsStyleSync) =
   window.setSafeTick(proc() =
@@ -491,7 +497,7 @@ proc runSettingsHost(background, confirming: bool): int =
   var backendCalls = systemWin32Calls()
   installSelectPopupCalls(backendCalls)
   let native = newWin32Backend(window, calls = backendCalls, renderer = application.canvasRenderer)
-  let session = native.attachWin32Backend(runtime)
+  let session = attachSettingsBackend(native, runtime)
   native.bindSession(session)
   window.bindSession(session, proc(): bool = activity.busy)
   bindSettingsSafeTick(window, native, runtime, addr styleSync)

@@ -1434,6 +1434,7 @@ static SettingsPalette settings_colors;
 static BOOL settings_colors_ready;
 static BOOL settings_is_dark;  // Windows apps light/dark setting read with the palette.
 static const WCHAR settings_face_key[] = L"Shiguang.SettingsFace";
+static const WCHAR settings_hover_key[] = L"Shiguang.SettingsHover";
 static const WCHAR settings_bg_key[] = L"Shiguang.SettingsBg";
 static const WCHAR leaf_ui_role_key[] = L"Leaf.Ui.Role";
 
@@ -1620,11 +1621,11 @@ static RECT settings_control_face(RECT r, int dpi, int dip) {
     return (RECT){r.left, r.top + inset, r.right, r.bottom - inset};
 }
 
-static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
+static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
     RECT r;
-    if (!GetClientRect(w, &r)) return;
+    if (!GetClientRect(w, &r)) return FALSE;
     int saved = SaveDC(dc);
-    if (!saved) return;
+    if (!saved) return FALSE;
     ensure_settings_palette();
     const SettingsPalette *c = &settings_colors;
     BOOL hc = c->high_contrast;
@@ -1632,7 +1633,7 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
     if (!dpi) dpi = 96;
     ensure_settings_fonts(dpi);
 
-    if (id == SETTINGS_FILE_TILE) { paint_tile(w,dc,r,c); RestoreDC(dc,saved); return; }
+    if (id == SETTINGS_FILE_TILE) { paint_tile(w,dc,r,c); RestoreDC(dc,saved); return TRUE; }
     if (id == SETTINGS_SIDEBAR) {
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SetDCBrushColor(dc, c->sidebar);
@@ -1641,7 +1642,7 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         SetDCBrushColor(dc, hc ? c->edge : c->card_edge);
         FillRect(dc, &border, GetStockObject(DC_BRUSH));
         RestoreDC(dc, saved);
-        return;
+        return TRUE;
     }
     if (id == SETTINGS_CARD_BOX || id == SETTINGS_BANNER_BOX) {
         BOOL banner = id == SETTINGS_BANNER_BOX;
@@ -1649,7 +1650,7 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         COLORREF border = banner ? c->banner_edge : c->card_edge;
         ui_aa_round_rect(dc, r, MulDiv(10, dpi, 96), c->surface, fill, border, TRUE);
         RestoreDC(dc, saved);
-        return;
+        return TRUE;
     }
     if (id == SETTINGS_WRAPPER) {
         uintptr_t own_bg = (uintptr_t)GetPropW(w, settings_bg_key);
@@ -1658,7 +1659,7 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         SetDCBrushColor(dc, bg);
         FillRect(dc, &r, GetStockObject(DC_BRUSH));
         RestoreDC(dc, saved);
-        return;
+        return TRUE;
     }
 
     uintptr_t parent_bg_kind = settings_parent_bg_kind(w);
@@ -1673,14 +1674,17 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
     SelectObject(dc, GetStockObject(DC_BRUSH));
     SelectObject(dc, GetStockObject(DC_PEN));
     SetDCBrushColor(dc, bg);
-    FillRect(dc, &r, GetStockObject(DC_BRUSH));
+    if (!FillRect(dc, &r, GetStockObject(DC_BRUSH))) {
+        RestoreDC(dc, saved);
+        return FALSE;
+    }
 
     if (id == SETTINGS_DIVIDER) {
         COLORREF line = hc ? c->edge : (parent_bg_kind == BG_SURFACE ? c->card_edge : c->divider);
         SetDCBrushColor(dc, line);
         FillRect(dc, &r, GetStockObject(DC_BRUSH));
         RestoreDC(dc, saved);
-        return;
+        return TRUE;
     }
 
     if (id == SETTINGS_MIN || id == SETTINGS_CLOSE) {
@@ -2018,6 +2022,42 @@ static void paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         }
     }
     RestoreDC(dc, saved);
+    return TRUE;
+}
+
+// Compose the background, rounded face, text and focus cue before showing any
+// pixels. Both WM_PAINT and the stock BUTTON's direct custom draws use this path.
+static void present_settings_face(HWND w, HDC dc, DWORD_PTR face) {
+    RECT r;
+    if (settings_is_button_face(face) && GetClientRect(w, &r) && r.right > 0 && r.bottom > 0) {
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bitmap = mem ? CreateCompatibleBitmap(dc, r.right, r.bottom) : NULL;
+        HGDIOBJ old = bitmap ? SelectObject(mem, bitmap) : NULL;
+        BOOL painted = old && paint_settings_face(w, mem, face) &&
+            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+        if (old) SelectObject(mem, old);
+        if (bitmap) DeleteObject(bitmap);
+        if (mem) DeleteDC(mem);
+        if (painted) return;
+    }
+    paint_settings_face(w, dc, face);
+}
+
+static void track_settings_hover(HWND w, UINT msg, DWORD_PTR face) {
+    if (msg == WM_MOUSEMOVE) {
+        if (GetPropW(w, settings_hover_key)) return;
+        // Captured moves can still arrive after the pointer leaves the button.
+        POINT p;
+        if (GetCapture() == w && (!GetCursorPos(&p) || WindowFromPoint(p) != w)) return;
+        TRACKMOUSEEVENT track = {.cbSize = sizeof track, .dwFlags = TME_LEAVE, .hwndTrack = w};
+        if (!TrackMouseEvent(&track) || !SetPropW(w, settings_hover_key, (HANDLE)1)) return;
+    } else if (!RemovePropW(w, settings_hover_key)) {
+        return;
+    }
+    // Only faces whose paint depends on 'hot' need an extra redraw.
+    if (face != SETTINGS_SWITCH && face != SETTINGS_NAV_ACTIVE &&
+        (face != SETTINGS_ACCENT_BTN || settings_colors.high_contrast))
+        InvalidateRect(w, NULL, FALSE);
 }
 
 static LRESULT CALLBACK settings_face_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp,
@@ -2027,6 +2067,7 @@ static LRESULT CALLBACK settings_face_proc(HWND w, UINT msg, WPARAM wp, LPARAM l
         if (ref == SETTINGS_TITLE) settings_title = NULL;
         if (ref == SETTINGS_BRAND) settings_brand = NULL;
         RemovePropW(w, settings_face_key);
+        RemovePropW(w, settings_hover_key);
         RemovePropW(w, settings_bg_key);
         RemoveWindowSubclass(w, settings_face_proc, id);
     }
@@ -2047,7 +2088,7 @@ static LRESULT CALLBACK settings_face_proc(HWND w, UINT msg, WPARAM wp, LPARAM l
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps = {0};
         HDC dc = BeginPaint(w, &ps);
-        if (dc) paint_settings_face(w, dc, ref);
+        if (dc) present_settings_face(w, dc, ref);
         EndPaint(w, &ps);
         return 0;
     }
@@ -2056,10 +2097,8 @@ static LRESULT CALLBACK settings_face_proc(HWND w, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
     BOOL button = settings_is_button_face(ref);
-    if (button && msg == WM_MOUSEMOVE) {
-        TRACKMOUSEEVENT track = {.cbSize = sizeof track, .dwFlags = TME_LEAVE, .hwndTrack = w};
-        TrackMouseEvent(&track);
-    }
+    if (button && (msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE))
+        track_settings_hover(w, msg, ref);
     LRESULT result = DefSubclassProc(w, msg, wp, lp);
     // The stock Button class can repaint directly during state/text changes. Keep
     // its auto-check/accessibility semantics, but restore our face immediately.
@@ -2067,7 +2106,7 @@ static LRESULT CALLBACK settings_face_proc(HWND w, UINT msg, WPARAM wp, LPARAM l
         msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_UPDATEUISTATE || msg == WM_SETTEXT ||
         msg == WM_STYLECHANGED || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
         msg == WM_LBUTTONDBLCLK || msg == WM_CANCELMODE || msg == WM_KEYDOWN || msg == WM_KEYUP ||
-        msg == WM_CAPTURECHANGED || msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE))
+        msg == WM_CAPTURECHANGED))
         RedrawWindow(w, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
     return result;
 }
@@ -2082,7 +2121,7 @@ static LRESULT CALLBACK settings_draw_proc(HWND w, UINT msg, WPARAM wp, LPARAM l
             const NMCUSTOMDRAW *draw = (const NMCUSTOMDRAW *)lp;
             DWORD_PTR face = (DWORD_PTR)GetPropW(note->hwndFrom, settings_face_key);
             if (face && draw->dwDrawStage == CDDS_PREPAINT) {
-                paint_settings_face(note->hwndFrom, draw->hdc, face);
+                present_settings_face(note->hwndFrom, draw->hdc, face);
                 return CDRF_SKIPDEFAULT;
             }
         }

@@ -759,7 +759,7 @@ when defined(windows) and defined(amd64):
       width = settingsWidth, height = settingsHeight).withNativeTheme(shadcnLight)
     let activity = newUiScopeActivity()
     let guarded = guardUiApplication(application, proc(): uint64 = uint64(GetCurrentThreadId()), activity)
-    let rt = newRuntime(guarded)
+    let rt = newRuntime(guarded, validator = proc(snapshot: Snapshot) = validateProps(snapshot.root))
     defer: rt.closeRuntime()
     const MaxPumpMessages = 64
     const MaxCoalescedHostTicks = 512
@@ -823,7 +823,7 @@ when defined(windows) and defined(amd64):
     var backendCalls = systemWin32Calls()
     app_host.installSelectPopupCalls(backendCalls)
     let native = newWin32Backend(window, calls = backendCalls, renderer = application.canvasRenderer)
-    let session = native.attachWin32Backend(rt)
+    let session = app_host.attachSettingsBackend(native, rt)
     native.bindSession(session)
     window.bindSession(session, proc(): bool = activity.busy)
     var styleSync = SettingsStyleSync()
@@ -891,11 +891,13 @@ when defined(windows) and defined(amd64):
       " update=" & $settingsFaceProp(navUpdate)
     # Click "软件更新" through native BM_CLICK -> WM_COMMAND -> WM_HOST_TICK -> safeTurn -> bindSettingsSafeTick.
     let revBefore = rt.acceptedRevision
+    let exportsBefore = rt.updateStats().snapshotExports
     discard SendMessageW(navUpdate, BM_CLICK, 0, 0)
     pumpBounded(12, "tab-switch")
     doAssert hostTicks > 0, "expected WM_HOST_TICK after BM_CLICK, got hostTicks=" & $hostTicks
     doAssert rt.acceptedRevision > revBefore,
       "expected Leaf revision advance after BM_CLICK: before=" & $revBefore & " after=" & $rt.acceptedRevision
+    doAssert rt.updateStats().snapshotExports == exportsBefore, "tab switch must not export a full snapshot"
     doAssert settingsFaceProp(navGeneral) == 7'u and settingsFaceProp(navUpdate) == 6'u,
       "unexpected post-switch nav faces: general=" & $settingsFaceProp(navGeneral) &
       " update=" & $settingsFaceProp(navUpdate)

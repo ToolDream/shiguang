@@ -212,6 +212,36 @@ static int WINAPI test_glyph_dib(HDC dst, int x, int y, DWORD w, DWORD h, int sx
     return SetDIBitsToDevice(dst, x, y, w, h, sx, sy, start, lines, bits, info, usage);
 }
 
+static BOOL menu_fixture, selection_fade, fail_menu_timer;
+static UINT menu_choice, menu_timer_delay;
+static ULONGLONG menu_clock;
+
+static BOOL WINAPI test_popup_menu(HMENU menu, UINT flags, int x, int y, int reserved, HWND w, const RECT *rect) {
+    if (!menu_fixture) return TrackPopupMenu(menu, flags, x, y, reserved, w, rect);
+    assert(flags & TPM_RETURNCMD);
+    return (BOOL)menu_choice;
+}
+
+static BOOL WINAPI test_system_parameters(UINT action, UINT param, PVOID value, UINT flags) {
+    if (menu_fixture && action == SPI_GETSELECTIONFADE) {
+        *(BOOL *)value = selection_fade;
+        return TRUE;
+    }
+    return SystemParametersInfoW(action, param, value, flags);
+}
+
+static ULONGLONG WINAPI test_tick_count(void) {
+    return menu_fixture ? menu_clock : GetTickCount64();
+}
+
+static UINT_PTR WINAPI test_set_timer(HWND w, UINT_PTR id, UINT delay, TIMERPROC callback) {
+    if (menu_fixture) {
+        menu_timer_delay = delay;
+        if (fail_menu_timer) return 0;
+    }
+    return SetTimer(w, id, delay, callback);
+}
+
 #define WindowFromPoint test_window_from_point
 #define GetCursorPos test_cursor_pos
 #define SetDIBitsToDevice test_glyph_dib
@@ -236,7 +266,15 @@ static void count_shared_snapshot(const Image *image) {
 #define TrackMouseEvent test_track_mouse
 #define InvalidateRect test_invalidate
 #define RedrawWindow test_redraw
+#define TrackPopupMenu test_popup_menu
+#define SystemParametersInfoW test_system_parameters
+#define GetTickCount64 test_tick_count
+#define SetTimer test_set_timer
 #include "../src/desktop_win.c"
+#undef SetTimer
+#undef GetTickCount64
+#undef SystemParametersInfoW
+#undef TrackPopupMenu
 #undef RedrawWindow
 #undef InvalidateRect
 #undef TrackMouseEvent
@@ -296,6 +334,55 @@ static void save_test(void) {
     IStream_Release(png);
 }
 
+static void tray_capture_test(void) {
+    menu_fixture = selection_fade = fail_blit = TRUE;
+    menu_clock = 1000;
+    menu_choice = 0;
+    SendMessageW(owner, TRAY_MSG, 0, WM_CONTEXTMENU);
+    assert(phase == IDLE && !menu_timer_delay && !blits);
+
+    menu_choice = CMD_CAPTURE;
+    fail_menu_timer = TRUE;
+    SendMessageW(owner, TRAY_MSG, 0, WM_CONTEXTMENU);
+    assert(phase == IDLE && !blits);
+    fail_menu_timer = FALSE;
+
+    SendMessageW(owner, TRAY_MSG, 0, WM_CONTEXTMENU);
+    assert(phase == WAITING_FOR_MENU && menu_timer_delay == TRAY_SELECTION_FADE_MS);
+    assert(!sg_update_can_restart() && !blits);
+    active_hotkey = HOTKEY_A;
+    SendMessageW(owner, WM_HOTKEY, HOTKEY_A, 0);
+    active_hotkey = 0;
+    assert(phase == WAITING_FOR_MENU && !blits);
+    menu_clock += TRAY_SELECTION_FADE_MS - 1;
+    SendMessageW(owner, WM_TIMER, TRAY_CAPTURE_TIMER, 0);
+    assert(phase == WAITING_FOR_MENU && menu_timer_delay == 1 && !blits);
+    SendMessageW(owner, WM_DISPLAYCHANGE, 0, 0);
+    assert(phase == IDLE && sg_update_can_restart());
+    SendMessageW(owner, WM_TIMER, TRAY_CAPTURE_TIMER, 0);
+    assert(!blits);
+
+    SendMessageW(owner, TRAY_MSG, 0, WM_CONTEXTMENU);
+    menu_clock++;
+    SendMessageW(owner, WM_TIMER, TRAY_CAPTURE_TIMER, 0);
+    assert(phase == WAITING_FOR_MENU && !blits); // A stale timer cannot complete the new request.
+    menu_clock += TRAY_SELECTION_FADE_MS - 1;
+    SendMessageW(owner, WM_TIMER, TRAY_CAPTURE_TIMER, 0);
+    assert(phase == IDLE && blits == 1);
+    SendMessageW(owner, WM_TIMER, TRAY_CAPTURE_TIMER, 0);
+    assert(blits == 1); // One capture attempt despite a duplicate notification.
+
+    selection_fade = FALSE;
+    menu_timer_delay = 0;
+    SendMessageW(owner, TRAY_MSG, 0, WM_CONTEXTMENU);
+    MSG command;
+    assert(phase == IDLE && !menu_timer_delay);
+    assert(PeekMessageW(&command, owner, COMMAND_MSG, COMMAND_MSG, PM_REMOVE) && command.wParam == CMD_CAPTURE);
+    DispatchMessageW(&command);
+    assert(phase == IDLE && blits == 2);
+    menu_fixture = fail_blit = FALSE;
+}
+
 static void hotkey_test(void) {
     MSG msg;
     while (PeekMessageW(&msg, owner, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {}
@@ -316,6 +403,8 @@ static void hotkey_test(void) {
     active_hotkey = 0;
     assert(!PeekMessageW(&msg, owner, WM_HOTKEY, WM_HOTKEY, PM_REMOVE));
     assert(PeekMessageW(&msg, owner, WM_APP + 99, WM_APP + 99, PM_REMOVE));
+    blits = 0;
+    tray_capture_test();
 
     phase = OUTPUT;
     for (int i = 0; i < 64; ++i) assert(PostMessageW(owner, WM_HOTKEY, HOTKEY_A, 0));
@@ -644,7 +733,7 @@ static void theme_test(void) {
     assert(light.surface != dark.surface && light.ink != dark.ink);
     assert(light.card_edge != light.edge && dark.card_edge != dark.edge);
     assert(light.sidebar != light.surface && dark.sidebar != dark.surface);
-    // Warm paper is the settings window background (its own surface), not the overlay.
+    // The settings window uses the official background layer in both modes.
     const SettingsPalette settings_light = ui_settings_palette(FALSE);
     const SettingsPalette settings_dark = ui_settings_palette(TRUE);
     assert(settings_light.surface == TOKEN_RGB(SG_THEME_LIGHT_BACKGROUND));
@@ -652,7 +741,7 @@ static void theme_test(void) {
     assert(GetRValue(settings_light.surface) >= GetGValue(settings_light.surface) &&
         GetGValue(settings_light.surface) >= GetBValue(settings_light.surface) &&
         GetBValue(settings_light.surface) < GetRValue(settings_light.surface));
-    assert(GetBValue(settings_dark.surface) <= GetGValue(settings_dark.surface));
+    assert(settings_dark.surface != dark.surface);
     assert(settings_light.surface != settings_dark.surface);
     assert(GetGValue(light.accent) > GetRValue(light.accent) &&
         GetGValue(light.accent) > GetBValue(light.accent));
@@ -1274,6 +1363,42 @@ static void shape_menu_test(void) {
     ui_colors = saved;
 }
 
+static void redo_panel_key_test(void) {
+    release_into_editor();
+    HWND overlay = surfaces[bar_monitor].window, panel = toolbar.window;
+    HWND redo = toolbar.buttons[ACT_REDO];
+    draft = (Mark){.tool = RECTANGLE, .color = palette[0], .width = 3,
+                   .x = 4, .y = 4, .end_x = 24, .end_y = 20};
+    commit_draft();
+    assert(flush_overlays() && history.used == 1);
+    size_t bytes = image_bytes(canvas.image.width, canvas.image.height);
+    Image restored = {.width = canvas.image.width, .height = canvas.image.height, .bgra = malloc(bytes)};
+    assert(restored.bgra);
+    memcpy(restored.bgra, canvas.image.bgra, bytes);
+
+    set_modifiers(TRUE, FALSE);
+    SendMessageW(overlay, WM_KEYDOWN, 'Z', 0);
+    set_modifiers(FALSE, FALSE);
+    assert(!history.used && IsWindowEnabled(redo));
+    SendMessageW(redo, BM_CLICK, 0, 0);
+    assert(history.used == 1 && !IsWindowEnabled(redo));
+    assert(flush_overlays() && !memcmp(canvas.image.bgra, restored.bgra, bytes));
+
+    // Deliver the key to the active panel as Win32 does when the last redo loses focus.
+    SetActiveWindow(panel);
+    SetFocus(NULL);
+    assert(GetActiveWindow() == panel && !GetFocus());
+    int before = copies;
+    expected_copy = &restored;
+    SendMessageW(panel, WM_SYSKEYDOWN, VK_RETURN, 1L << 29); // Alt context.
+    SendMessageW(panel, WM_SYSKEYDOWN, VK_RETURN, 1L << 30); // Repeated key.
+    assert(phase == EDITING && copies == before);
+    SendMessageW(panel, WM_SYSKEYDOWN, VK_RETURN, 0);
+    assert(phase == IDLE && copies == before + 1 && !toolbar.window);
+    expected_copy = NULL;
+    free(restored.bgra);
+}
+
 static void edit_test(void) {
     theme_test();
     render_test();
@@ -1375,6 +1500,7 @@ static void edit_test(void) {
     owner_proc(owner, COMMAND_MSG, CMD_SAVE, 0);
     assert(shared_snapshots == 1); // Reusing history is local, even when both exports succeed.
     undo_shortcut_test();
+    redo_panel_key_test();
 }
 
 static void assert_no_target(void) {

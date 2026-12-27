@@ -17,8 +17,9 @@ def main():
     ref = os.environ.get("GITHUB_REF", "")
     version = ref[11:] if ref.startswith("refs/tags/v") else f"0.r{order}.g{commit[:12]}"
     binary = Path("build/shiguang").read_bytes()
+    leaf = "f6678ee55f3a028e384a9980b218376b89b58712"
     leaf_license = output("git", "-C", os.environ.get("LEAF_DIR", "../leaf"), "show",
-                          "dda15b4de1a082fdeecf6ea3d120ed0d130b5613:LICENSE")
+                          f"{leaf}:LICENSE")
     for name in ("shiguang-linux-x64.tar.gz", "shiguang-omarchy-arch-x64.pkg.tar.zst",
                  "shiguang-ubuntu-debian-x64.deb"):
         package = Path("dist/linux") / name
@@ -45,6 +46,7 @@ def main():
             build = json.loads(info.read_bytes())
             assert build["repo"] == "ToolDream/shiguang" and build["order"] == int(order)
             assert build["version"] == version and build["commit"] == commit
+            assert build["leaf"] == leaf
             assert build["sha256"] == hashlib.sha256(binary).hexdigest()
             print(name, version, commit, build["sha256"])
 

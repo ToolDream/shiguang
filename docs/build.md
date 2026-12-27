@@ -1,12 +1,12 @@
 # 环境、架构与构建
 
-以下为 Windows 桌面版。Omarchy / Hyprland 使用[独立的 Linux 构建入口和 Leaf 版本](linux.md)。
+以下为 Windows 桌面版。Omarchy / Hyprland 使用[独立的 Linux 构建入口](linux.md)。
 
 ## 环境
 
 - 运行：Windows x64（Windows 10 1703 或更新）。
 - 编译：Go **1.25+**（共享静态库），Nim **2.2.6+**，PATH 中可用的 x64 MinGW-w64 GCC 和 windres，以及 [Leaf](https://github.com/SatoriTours/Leaf) 源码。
-- Leaf 固定为 `0.1.0` 提交 `7e42bff0d1e7c91f936a3212946c06bcff1f1ff2`，无需修改。本地开发把 Leaf 放在相邻目录 `../leaf`；流水线检出到仓库内 `leaf/`，对应命令用 `--path:leaf/src`。
+- Windows 和 Linux 共用 Leaf 固定提交 `f6678ee55f3a028e384a9980b218376b89b58712`。本地开发把 Leaf 放在相邻目录 `../leaf`；流水线检出到仓库内 `leaf/`，对应命令用 `--path:leaf/src`。
 - 界面统一使用 Leaf 官方主题 Pine Paper（预设 `pinePaperTheme(ThemeMode.system)`，跟随 Windows 亮暗；高对比度仍用系统色）。`src/leaf_theme_tokens.h` 由 `nim c -r --path:leaf/src scripts/generate_theme_tokens.nim` 从该提交生成，请勿手改；`tests/settings_capabilities_test.nim` 会核对它与 Leaf 的 token 是否一致。
 
 ## 架构
@@ -44,7 +44,7 @@ if ($LASTEXITCODE -ne 0) { throw "拾光截图构建失败" }
 git -C ../leaf rev-parse HEAD
 ~~~
 
-输出应为 `7e42bff0d1e7c91f936a3212946c06bcff1f1ff2`。
+输出应为 `f6678ee55f3a028e384a9980b218376b89b58712`。
 
 ## 光点图标
 

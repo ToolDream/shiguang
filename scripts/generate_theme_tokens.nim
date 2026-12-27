@@ -50,7 +50,7 @@ proc render(): string =
 let target = currentSourcePath().parentDir.parentDir / "src" / "leaf_theme_tokens.h"
 let text = render()
 if paramCount() >= 1 and paramStr(1) == "--check":
-  if not fileExists(target) or readFile(target) != text:
+  if not fileExists(target) or readFile(target).replace("\r\n", "\n") != text:
     stderr.writeLine "leaf_theme_tokens.h is stale: " & target
     quit 1
   echo "leaf_theme_tokens.h matches Leaf"

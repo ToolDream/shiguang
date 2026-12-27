@@ -23,14 +23,14 @@ ldd -r ./shiguang
 ./shiguang
 ```
 
-新包内的 `BUILD-MANIFEST.json` 记录版本、完整源码提交和程序 SHA-256。便携版解压到空目录后查看同级文件；包管理器安装后查看 `/usr/share/shiguang/BUILD-MANIFEST.json`，程序位于 `/usr/bin/shiguang`，下文构建路径替换为 `shiguang` 即可。
+新包内的 `BUILD-MANIFEST.json` 记录版本、完整源码提交、Leaf 提交和程序 SHA-256。便携版解压到空目录后查看同级文件；包管理器安装后查看 `/usr/share/shiguang/BUILD-MANIFEST.json`，程序位于 `/usr/bin/shiguang`，下文构建路径替换为 `shiguang` 即可。
 
 Linux 没有内置更新，也未添加软件源；更新时重新下载、核验并安装。开发包版本为 `0.r<源码序号>.g<短提交>`，正式包去掉 tag 的 `v`，包修订号为 `1`；切换通道前请核实包管理器的版本提示。
 
 ## 构建
 
 - Linux x86_64、Git、tar、Bash、Nim 2.2.6 或更高版本（CI 固定为 2.2.6）、GCC、pkg-config、GTK 4.14+（含 Wayland 后端）、Cairo、Pango、Wayland 1.20+ 客户端开发文件及 `wayland-scanner`。测试还使用 Wayland 服务端库。Arch 对应包包括 `base-devel git nim gtk4 cairo pango wayland`。中文显示需要中文字体。
-- Linux 固定 [Leaf dda15b4](https://github.com/SatoriTours/Leaf/commit/dda15b4de1a082fdeecf6ea3d120ed0d130b5613)。脚本从本地 Git 仓库（默认 `../leaf`）只读导出该提交的 `src/` 和 `LICENSE`，不需要切换分支。[Windows 构建](build.md)仍使用原有版本。
+- Linux 与 [Windows 构建](build.md) 共用固定的 [Leaf f6678ee](https://github.com/SatoriTours/Leaf/commit/f6678ee55f3a028e384a9980b218376b89b58712)。脚本从本地 Git 仓库（默认 `../leaf`）只读导出该提交的 `src/` 和 `LICENSE`，不需要切换分支。
 - Arch 只构建本地程序时可直接使用系统包 `gtk4-layer-shell`（1.3.0+），不设置 `GTK_LAYER_SHELL_DIR`，运行 `scripts/build_linux.sh`。脚本用 `ldd` 检查该库先于 `libwayland-client` 加载。
 - Ubuntu 24.04 没有该库的发行版包。发布构建和 `--test` 使用固定的 [gtk4-layer-shell 1.3.0](https://github.com/wmww/gtk4-layer-shell/commit/1c963c51514581c41b9bdae08cdf69171265cdda) 源码，需 Meson、Ninja、Python 3、`wayland-protocols` 及 Wayland 服务端开发文件。构建只写入本地 `build/`，不安装该库。
 - [协议 XML](../src/wlr-screencopy-unstable-v1.xml) 来自 [Hyprland 250940b](https://github.com/hyprwm/Hyprland/blob/250940bc9dee84270f53a61281c26f0b3148ab39/protocols/wlr-screencopy-unstable-v1.xml)，保留原版权和许可。构建时生成协议代码，不下载 SDK 或安装系统依赖。

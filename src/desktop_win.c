@@ -23,8 +23,9 @@
 #define CAPTURE_CLASS L"Shiguang.FrozenMonitor"
 enum { TRAY_MSG = WM_APP + 1, COMMAND_MSG, PREVIEW_WAKE, HOTKEY_A = 1, HOTKEY_B = 2, HOTKEY_CANCEL = 3 };
 enum { CMD_CAPTURE = 1, CMD_COPY, CMD_SAVE, CMD_SETTINGS, CMD_EXIT, CMD_UPDATE, CMD_SHARE };
-enum { UPDATE_TIMER = 1, SHARE_RETRY_TIMER };
-enum Phase { IDLE, PREPARING, SELECTING, EDITING, OUTPUT, DRAINING };
+enum { UPDATE_TIMER = 1, SHARE_RETRY_TIMER, TRAY_CAPTURE_TIMER };
+enum { TRAY_SELECTION_FADE_MS = 300 };
+enum Phase { IDLE, WAITING_FOR_MENU, PREPARING, SELECTING, EDITING, OUTPUT, DRAINING };
 enum { MAX_DISPLAYS = 64 };
 
 typedef struct {
@@ -57,6 +58,7 @@ static int active_hotkey;
 static BOOL recording_hotkey;
 static HHOOK recording_hook;
 static enum Phase phase;
+static ULONGLONG tray_capture_deadline;
 static BOOL layout_invalid, dragging, escape_registered, preview_failed;
 static unsigned paint_depth;
 static BOOL wide_desktop;
@@ -467,6 +469,11 @@ static void preview_failure(void) {
 }
 
 static void cancel_capture(void) {
+    if (phase == WAITING_FOR_MENU) {
+        KillTimer(owner, TRAY_CAPTURE_TIMER);
+        idle();
+        return;
+    }
     if (phase == PREPARING || paint_depth || (phase == OUTPUT && base.bgra)) {
         layout_invalid = TRUE;
         PostMessageW(owner, PREVIEW_WAKE, 0, 0);
@@ -1370,7 +1377,8 @@ static void start_capture(void) {
     layout_invalid = FALSE;
     preview_failed = FALSE;
     selection = (Rect){0};
-    // Let the closed tray menu leave DWM before reading any pixels.
+    // Sync with the compositor before reading pixels. The tray selection fade
+    // has its own wait before this point.
     DwmFlush();
     BOOL ok = freeze_desktop();
     HWND focus = NULL;
@@ -2645,6 +2653,12 @@ static void copied_files(HWND w, BOOL retry) {
     for (UINT i=0;i<32;++i) if(paths[i]){SGFile(paths[i]);free(paths[i]);}
 }
 
+static void arm_tray_capture(UINT delay) {
+    if (SetTimer(owner, TRAY_CAPTURE_TIMER, delay, NULL)) return;
+    cancel_capture();
+    notice(L"无法安排托盘截图，请重试。");
+}
+
 static void tray_menu(void) {
     if (phase != IDLE || menu_open) return;
     HMENU menu = CreatePopupMenu();
@@ -2666,9 +2680,20 @@ static void tray_menu(void) {
         chosen = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                                      p.x, p.y, 0, owner, NULL);
     }
-    menu_open = FALSE;
     DestroyMenu(menu);
+    menu_open = FALSE;
     PostMessageW(owner, WM_NULL, 0, 0);
+    if (chosen == CMD_CAPTURE) {
+        BOOL selection_fade = TRUE;
+        // Windows can keep the chosen row visible after TrackPopupMenu returns.
+        // There is no completion notification for that separate animation.
+        if (!SystemParametersInfoW(SPI_GETSELECTIONFADE, 0, &selection_fade, 0) || selection_fade) {
+            phase = WAITING_FOR_MENU;
+            tray_capture_deadline = GetTickCount64() + TRAY_SELECTION_FADE_MS;
+            arm_tray_capture(TRAY_SELECTION_FADE_MS);
+            return;
+        }
+    }
     if (chosen) PostMessageW(owner, COMMAND_MSG, (WPARAM)chosen, 0);
 }
 
@@ -2687,6 +2712,18 @@ static LRESULT CALLBACK owner_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CLIPBOARDUPDATE: copied_files(w,FALSE); return 0;
     case WM_TIMER:
+        if (wp == TRAY_CAPTURE_TIMER) {
+            if (phase != WAITING_FOR_MENU) return 0;
+            ULONGLONG now = GetTickCount64();
+            // KillTimer leaves any already queued notifications in the queue.
+            if (now < tray_capture_deadline) arm_tray_capture((UINT)(tray_capture_deadline - now));
+            else {
+                KillTimer(w, TRAY_CAPTURE_TIMER);
+                phase = IDLE;
+                start_capture();
+            }
+            return 0;
+        }
         if (wp==SHARE_RETRY_TIMER){copied_files(w,TRUE);return 0;}
         if (wp==UPDATE_TIMER && share_listener && SGNeedsBaseline()){
             clip_baseline(&clip,GetClipboardSequenceNumber());KillTimer(w,SHARE_RETRY_TIMER);SGActivateAfterBaseline();

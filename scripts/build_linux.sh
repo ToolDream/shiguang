@@ -15,7 +15,11 @@ pkg-config --print-errors --exists 'wayland-client >= 1.20' pangocairo 'gtk4 >= 
 
 # Read only committed sources, without switching or copying the user's working tree.
 leaf=${LEAF_DIR:-../leaf}
-pin=dda15b4de1a082fdeecf6ea3d120ed0d130b5613
+pin=f6678ee55f3a028e384a9980b218376b89b58712
+if [[ ${LEAF_COMMIT:-$pin} != "$pin" ]]; then
+  echo "CI 的 Leaf 提交与 Linux 构建固定提交 $pin 不一致。" >&2
+  exit 1
+fi
 # Leaf embeds source paths in component IDs. A random directory changes every rebuild.
 mkdir -p build/linux
 snapshot="$PWD/build/linux/leaf-$pin"
@@ -93,4 +97,5 @@ else
       /libwayland-client\.so/ {client=NR} END {exit missing || !layer || layer >= client}' ||
       { echo "gtk4-layer-shell 必须先于 wayland-client 加载" >&2; exit 1; }
   fi
+  printf '%s\n' "$pin" > build/linux/Leaf-COMMIT
 fi

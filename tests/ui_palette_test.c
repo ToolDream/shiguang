@@ -23,6 +23,10 @@ static unsigned channel_red(uint32_t color) { return color & 255u; }
 static unsigned channel_green(uint32_t color) { return (color >> 8) & 255u; }
 static unsigned channel_blue(uint32_t color) { return (color >> 16) & 255u; }
 
+static uint32_t token_colorref(uint32_t rgb) {
+    return ((rgb & 0xffu) << 16) | (rgb & 0xff00u) | (rgb >> 16);
+}
+
 static void test_official_theme_source(void) {
     // Leaf's official Pine Paper preset is the only theme source: warm paper window
     // surfaces, popover panels, and a pine accent. A private blue-gray palette, or a
@@ -31,14 +35,16 @@ static void test_official_theme_source(void) {
     UiPalette dark = ui_normal_palette(true);
     SettingsPalette settings_light = ui_settings_palette(false);
     SettingsPalette settings_dark = ui_settings_palette(true);
-    // The window background is warm paper, never plain white or blue-gray.
+    assert(settings_light.surface == token_colorref(SG_THEME_LIGHT_BACKGROUND));
+    assert(settings_dark.surface == token_colorref(SG_THEME_DARK_BACKGROUND));
+    // The light window uses warm paper.
     assert(channel_red(settings_light.surface) >= channel_green(settings_light.surface));
     assert(channel_green(settings_light.surface) >= channel_blue(settings_light.surface));
     assert(channel_blue(settings_light.surface) < channel_red(settings_light.surface));
-    assert(channel_blue(settings_dark.surface) <= channel_green(settings_dark.surface));
     // The floating toolbar sits on the official popover layer above that background.
     assert(light.surface != settings_light.surface);
-    assert(dark.surface != settings_dark.surface);
+    assert(dark.surface == token_colorref(SG_THEME_DARK_POPOVER));
+    assert(luminance(dark.surface) > luminance(settings_dark.surface));
     // Pine accent in both modes, not the former steel blue.
     assert(channel_green(light.accent) > channel_red(light.accent));
     assert(channel_green(light.accent) > channel_blue(light.accent));

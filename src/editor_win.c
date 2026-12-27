@@ -281,6 +281,20 @@ static void draw_icon(const DRAWITEMSTRUCT *item, const Panel *p) {
     RestoreDC(dc, saved);
 }
 
+static BOOL forward_panel_key(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if ((msg == WM_CHAR || msg == WM_SYSCHAR) && wp == 27) return TRUE;
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
+        (wp == VK_ESCAPE || wp == VK_RETURN || wp == VK_TAB ||
+         ((wp == 'S' || wp == 'Z') && GetKeyState(VK_CONTROL) < 0))) {
+        HWND overlay = GetAncestor(w, GA_ROOTOWNER);
+        if (overlay && overlay != w) {
+            SendMessageW(overlay, msg, wp, lp);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static LRESULT CALLBACK panel_button_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp,
                                           UINT_PTR id, DWORD_PTR ref) {
     (void)ref;
@@ -298,16 +312,7 @@ static LRESULT CALLBACK panel_button_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp
         InvalidateRect(w, NULL, FALSE);
     }
     if (msg == WM_MOUSELEAVE) InvalidateRect(w, NULL, FALSE);
-    if ((msg == WM_CHAR || msg == WM_SYSCHAR) && wp == 27) return 0;
-    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
-        (wp == VK_ESCAPE || wp == VK_RETURN || wp == VK_TAB ||
-         ((wp == 'S' || wp == 'Z') && GetKeyState(VK_CONTROL) < 0))) {
-        HWND overlay = GetAncestor(w, GA_ROOTOWNER);
-        if (overlay && overlay != w) {
-            SendMessageW(overlay, msg, wp, lp);
-            return 0;
-        }
-    }
+    if (forward_panel_key(w, msg, wp, lp)) return 0;
     return DefSubclassProc(w, msg, wp, lp);
 }
 
@@ -317,6 +322,10 @@ static LRESULT CALLBACK panel_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     }
     Panel *p = (Panel *)GetWindowLongPtrW(w, GWLP_USERDATA);
+    // With no focused child, Win32 delivers ordinary keys as WM_SYSKEYDOWN
+    // to the active panel with the Alt context bit clear.
+    UINT key_message = msg == WM_SYSKEYDOWN && !(lp & (1L << 29)) ? WM_KEYDOWN : msg;
+    if (p && key_message != WM_SYSKEYDOWN && forward_panel_key(w, key_message, wp, lp)) return 0;
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_PAINT) {

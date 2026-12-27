@@ -11,6 +11,7 @@ permissions:
 
 env:
   ZIP_NAME: shiguang-windows-x64.zip
+  LEAF_COMMIT: f6678ee55f3a028e384a9980b218376b89b58712
 
 jobs:
   build:
@@ -30,14 +31,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: SatoriTours/Leaf
-          ref: 7e42bff0d1e7c91f936a3212946c06bcff1f1ff2
+          ref: ${{ env.LEAF_COMMIT }}
           path: leaf
           persist-credentials: false
 
       - name: 校验 Leaf 提交
         shell: pwsh
-        env:
-          LEAF_COMMIT: 7e42bff0d1e7c91f936a3212946c06bcff1f1ff2
         run: |
           $actual = (git -C leaf rev-parse HEAD).Trim()
           if ($actual -ne $env:LEAF_COMMIT) { throw "Leaf 提交不匹配：$actual" }
@@ -115,6 +114,8 @@ jobs:
       - name: 设置视图能力检查（含登录启动）
         shell: pwsh
         run: |
+          nim c -r --path:leaf/src --nimcache:build/theme-token-cache --out:build/check-theme-tokens.exe scripts/generate_theme_tokens.nim --check
+          if ($LASTEXITCODE -ne 0) { throw 'Leaf 主题 token 生成检查失败' }
           nim c -r --path:leaf/src --nimcache:build/transfer-view-cache --out:build/transfer-view.exe tests/transfer_view_test.nim
           if ($LASTEXITCODE -ne 0) { throw 'Leaf 原生传输视图回归失败' }
           $output = & nim c -r --path:leaf/src --nimcache:build/nimcache --out:build/settings_capabilities_test.exe tests/settings_capabilities_test.nim 2>&1
@@ -297,7 +298,7 @@ jobs:
             commit = $env:SG_COMMIT
             event = $env:GITHUB_EVENT_NAME
             run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
-            leaf = '7e42bff0d1e7c91f936a3212946c06bcff1f1ff2'
+            leaf = $env:LEAF_COMMIT
             nim = "$(nim --version | Select-Object -First 1)"
             go = (go env GOVERSION).Trim()
             gcc = "$(gcc --version | Select-Object -First 1)"
@@ -467,7 +468,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: SatoriTours/Leaf
-          ref: dda15b4de1a082fdeecf6ea3d120ed0d130b5613
+          ref: ${{ env.LEAF_COMMIT }}
           path: leaf
           persist-credentials: false
 

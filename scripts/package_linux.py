@@ -2,13 +2,14 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 from xml.etree import ElementTree
 
 from linux_assets import DEV_TAG, manifest, names, version
-from update_release import REPO, digest, require
+from update_release import REPO, SHA, digest, require
 
 ARCH_DEPS = ("glibc>=2.35", "gtk4>=4.14", "glib2", "cairo", "pango", "gdk-pixbuf2",
              "graphene", "libx11", "wayland>=1.20")
@@ -52,6 +53,9 @@ def licenses():
 
 def pack(root, binary, commit, tag, order, epoch, run_id):
     v = version(commit, tag, order)
+    leaf = Path("build/linux/Leaf-COMMIT").read_text().strip()
+    require(re.fullmatch(SHA, leaf) and leaf == os.environ.get("LEAF_COMMIT", leaf),
+            "invalid Linux Leaf build identity")
     portable, arch, deb = (root / n for n in names(commit, tag, order))
     root.mkdir(parents=True, exist_ok=True)
     require(not any(root.iterdir()), "Linux output directory must be empty")
@@ -67,7 +71,7 @@ def pack(root, binary, commit, tag, order, epoch, run_id):
         license_file.write_text(licenses(), encoding="utf-8")
         identity = stage / "usr/share/shiguang/BUILD-MANIFEST.json"
         identity.parent.mkdir()
-        identity.write_text(json.dumps(dict(repo=REPO, commit=commit, version=v, tag=tag,
+        identity.write_text(json.dumps(dict(repo=REPO, commit=commit, leaf=leaf, version=v, tag=tag,
                                              order=order, sha256=digest(binary.read_bytes())),
                                        sort_keys=True) + "\n")
         tar = ["tar", "--sort=name", "--owner=0", "--group=0", "--numeric-owner", f"--mtime=@{epoch}"]

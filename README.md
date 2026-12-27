@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/logo.png" width="112" height="112" alt="拾光图标：蓝色圆角底上的白色光芒与小光点">
+  <img src="./docs/images/logo.svg" width="112" height="112" alt="拾光图标：蓝色圆角底上的白色光芒与小光点">
 </p>
 
 # 拾光截图

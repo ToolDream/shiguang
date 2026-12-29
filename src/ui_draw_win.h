@@ -157,27 +157,23 @@ static inline void ui_aa_circle(HDC dc, RECT r, COLORREF bg, COLORREF fill,
 }
 
 static inline void ui_aa_switch(HDC dc, RECT r, COLORREF bg, BOOL on, BOOL disabled,
-                                const SettingsPalette *c, int dpi) {
+                                BOOL hot, const SettingsPalette *c, int dpi, BOOL compact) {
     int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return;
-    // A 44x28 hit target shows a slimmer 34x17 track; the thumb keeps clear contrast.
-    int track_h = MulDiv(17, dpi, 96);
-    int track_w = MulDiv(34, dpi, 96);
+    int track_h = MulDiv(compact ? 19 : 22, dpi, 96);
+    int track_w = MulDiv(compact ? 32 : 38, dpi, 96);
     if (track_w > w) track_w = w;
     if (track_h > h) track_h = h;
     int ox = w - track_w;
     int oy = (h - track_h) / 2;
     BOOL hc = c->high_contrast;
     BOOL enabled_on = on && !disabled;
-    BOOL dark = GetRValue(c->surface) < 128;
-    // OFF keeps a hairline edge so the rail reads in dark mode, and the knob avoids a harsh
-    // pure white there while preserving a clear left/right position difference.
     COLORREF track_fill = enabled_on ? (hc ? c->active : c->accent)
-        : (hc ? c->surface : (disabled ? c->card_edge : (dark ? c->card_edge : c->edge)));
+        : (hc ? c->surface : (disabled ? c->card_edge : c->edge));
     COLORREF track_border = hc ? (disabled ? c->muted : (enabled_on ? c->active : c->ink))
-        : (enabled_on ? c->accent : c->edge);
+        : (enabled_on ? c->accent : (hot && !disabled ? c->focus : c->edge));
     COLORREF thumb_fill = hc ? (enabled_on ? c->active_ink : (disabled ? c->muted : c->ink))
-        : (disabled ? c->hover : (dark && !enabled_on ? c->ink : RGB(255, 255, 255)));
+        : (disabled ? c->hover : enabled_on ? c->accent_ink : RGB(255, 255, 255));
 
     UiSsaaSurface s;
     if (!ui_ssaa_begin(&s, dc, w, h, bg)) {
@@ -281,7 +277,7 @@ static inline void ui_aa_caption_glyph(HDC dc, RECT r, BOOL close_btn, COLORREF 
     ui_ssaa_present(&s, dc, r.left, r.top);
 }
 
-// kind: 0 settings sliders, 1 update refresh, 2 transfer (two-way arrows).
+// kind: 0 settings sliders, 1 update refresh, 2 transfer, 3 exit.
 static inline void ui_aa_nav_icon(HDC dc, int x, int y, int side, int kind,
                                   COLORREF bg, COLORREF ink, int dpi) {
     if (side <= 0) return;
@@ -315,6 +311,13 @@ static inline void ui_aa_nav_icon(HDC dc, int x, int y, int side, int kind,
         int c1 = sw * 6 / 16, c2 = sw * 10 / 16;
         Ellipse(s.dc, c1 - rad, y1 - rad, c1 + rad, y1 + rad);
         Ellipse(s.dc, c2 - rad, y2 - rad, c2 + rad, y2 + rad);
+    } else if (kind == 3) {
+        int l = sw * 3 / 16, r = sw * 13 / 16, mid = sw / 2, head = sw * 3 / 16;
+        MoveToEx(s.dc, mid, l, NULL); LineTo(s.dc, l, l);
+        LineTo(s.dc, l, r); LineTo(s.dc, mid, r);
+        MoveToEx(s.dc, mid - head, mid, NULL); LineTo(s.dc, r, mid);
+        MoveToEx(s.dc, r - head, mid - head, NULL); LineTo(s.dc, r, mid);
+        LineTo(s.dc, r - head, mid + head);
     } else {
         // Crisp circular refresh arrow ("软件更新").
         int pad = sw * 3 / 16;
@@ -330,6 +333,42 @@ static inline void ui_aa_nav_icon(HDC dc, int x, int y, int side, int kind,
     if (old_pen) SelectObject(s.dc, old_pen);
     if (pen) DeleteObject(pen);
     ui_ssaa_present(&s, dc, x, y);
+}
+
+static inline void ui_aa_transfer_empty(HDC dc, RECT r, COLORREF paper,
+                                         COLORREF ink, COLORREF tint, int dpi) {
+    int w = MulDiv(116, dpi, 96), h = MulDiv(56, dpi, 96);
+    if (w > r.right - r.left || h > r.bottom - r.top) return;
+    UiSsaaSurface s;
+    if (!ui_ssaa_begin(&s, dc, w, h, paper)) return;
+    int sw = w * 4, sh = h * 4;
+    const int screen = sw * 53 / 100, bottom = sh * 39 / 56;
+    const int phone = sw * 78 / 100, foot = sh * 50 / 56;
+    int edge = MulDiv(6, dpi, 96), corner = MulDiv(24, dpi, 96);
+    LOGBRUSH stroke = {BS_SOLID, ink, 0};
+    HPEN pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
+                           edge, &stroke, 0, NULL);
+    HGDIOBJ old_pen = pen ? SelectObject(s.dc, pen) : NULL;
+    HGDIOBJ old_brush = SelectObject(s.dc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(s.dc, tint);
+    RoundRect(s.dc, edge, edge, screen, bottom, corner, corner);
+    RoundRect(s.dc, phone, sh / 8, sw - edge, foot, corner, corner);
+    MoveToEx(s.dc, screen * 2 / 5, bottom, NULL); LineTo(s.dc, screen / 3, foot);
+    MoveToEx(s.dc, screen * 3 / 5, bottom, NULL); LineTo(s.dc, screen * 2 / 3, foot);
+    MoveToEx(s.dc, screen / 4, foot, NULL); LineTo(s.dc, screen * 3 / 4, foot);
+    MoveToEx(s.dc, phone + (sw - phone) / 3, sh * 43 / 56, NULL);
+    LineTo(s.dc, phone + 2 * (sw - phone) / 3, sh * 43 / 56);
+    MoveToEx(s.dc, screen / 7, sh / 2, NULL);
+    LineTo(s.dc, screen / 3, sh / 3); LineTo(s.dc, screen / 2, sh / 2);
+    LineTo(s.dc, screen * 7 / 10, sh / 4); LineTo(s.dc, screen * 9 / 10, sh / 2);
+    if (old_brush) SelectObject(s.dc, old_brush);
+    if (old_pen) SelectObject(s.dc, old_pen);
+    if (pen) DeleteObject(pen);
+    int x = (r.left + r.right - w) / 2, y = (r.top + r.bottom - h) / 2;
+    ui_ssaa_present(&s, dc, x, y);
+    int side = MulDiv(23, dpi, 96);
+    ui_aa_nav_icon(dc, x + (screen + phone) / 8 - side / 2, y + (h - side) / 2,
+                   side, 2, paper, ink, dpi);
 }
 
 static inline void ui_aa_info_icon(HDC dc, int x, int y, int side,

@@ -3,8 +3,31 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <wtsapi32.h>
 #include <stdint.h>
 #include <wchar.h>
+
+int sg_update_recovery_message(wchar_t *title, wchar_t *message, UINT flags) {
+    wchar_t path[MAX_PATH];
+    DWORD count = GetModuleFileNameW(NULL, path, MAX_PATH);
+    if (!count) return 0;
+    if (count < MAX_PATH) return MessageBoxW(NULL, message, title, flags) == IDOK;
+
+    // In-process dialogs can fail fast on this path length. Ask Windows to
+    // display the result in this process's own interactive session.
+    DWORD session, response = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return 0;
+    HMODULE module = LoadLibraryExW(L"wtsapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) return 0;
+    __typeof__(&WTSSendMessageW) send =
+        (__typeof__(&WTSSendMessageW))GetProcAddress(module, "WTSSendMessageW");
+    BOOL shown = send && send(WTS_CURRENT_SERVER_HANDLE, session,
+        title, (DWORD)(wcslen(title) * sizeof *title),
+        message, (DWORD)(wcslen(message) * sizeof *message),
+        flags, 0, &response, TRUE);
+    FreeLibrary(module);
+    return shown && response == IDOK;
+}
 
 static int quoted(wchar_t *dest, size_t cap, const wchar_t *value) {
     size_t n = wcslen(value), trailing = 0;
@@ -19,8 +42,16 @@ static int quoted(wchar_t *dest, size_t cap, const wchar_t *value) {
     return 1;
 }
 
+static const wchar_t *launch_path(const wchar_t *path) {
+    // Keep short paths in DOS form for the child's Win32 resource loading.
+    if (wcsncmp(path, L"\\\\?\\", 4) == 0 && wcslen(path + 4) < MAX_PATH) return path + 4;
+    return path;
+}
+
 static HANDLE launch(const wchar_t *exe, const wchar_t *cwd, const wchar_t *command_args,
                      HANDLE handles[], size_t count) {
+    exe = launch_path(exe);
+    cwd = launch_path(cwd);
     wchar_t command[32768];
     if (!quoted(command, sizeof command / sizeof *command, exe)) return NULL;
     size_t count_chars = wcslen(command);

@@ -24,6 +24,7 @@ void SGClipboardWarning(void);
 void SGFile(const char *local_utf8_path);
 void SGPNG(const void *data, size_t size);
 char *SGExport(const char *item_id);
+void *SGInboxPreview(const char *item_id, size_t *size);
 void SGSuspend(void);
 void SGResume(void);
 void SGClose(void);

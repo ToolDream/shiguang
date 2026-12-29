@@ -4,6 +4,16 @@ import update_package
 
 when defined(windows):
   {.compile: "update_identity_win.c".}
+  const UpdatePathCapacity* = 8192
+  proc fullUpdatePath(path, output: WideCString; capacity: uint32): cint
+    {.cdecl, importc: "sg_update_full_path".}
+
+  proc updatePath*(path: string): string =
+    let output = newWideCString(UpdatePathCapacity)
+    if fullUpdatePath(newWideCString(path), output, UpdatePathCapacity) == 0:
+      raise newException(OSError, "update path is not a fixed local path")
+    result = $output
+
   proc directoryId(path, output: WideCString; capacity: csize_t): cint
     {.cdecl, importc: "sg_update_directory_id".}
   proc moveOwnedDir(src, dst, identity: WideCString): cint
@@ -92,7 +102,7 @@ proc readBounded*(path: string; cap: int; missing = false): string =
   defer: f.close()
   result = newString(int(info.size) + 1)
   let n = f.readChars(result)
-  if n != info.size: invalid("update file size changed: " & path)
+  if n != info.size: raise newException(IOError, "update file size changed: " & path)
   result.setLen(n)
 
 proc writeDurable*(path, bytes: string) =

@@ -298,32 +298,33 @@ static HRESULT copy_file_no_replace(const wchar_t *src_path, const wchar_t *dest
 
 // Decode only an indexed receipt. The path queue is never a thumbnail source.
 HBITMAP inbox_thumbnail(const char *id) {
-    char *src = SGExport(id);
-    if (!src) return NULL;
-    wchar_t path[32768];
-    BOOL valid = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, path, ARRAYSIZE(path)) > 0;
-    SGFree(src);
-    if (!valid) return NULL;
-    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                              FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (file == INVALID_HANDLE_VALUE) return NULL;
-    BY_HANDLE_FILE_INFORMATION info;
+    size_t size = 0;
+    BYTE *data = SGInboxPreview(id, &size);
+    if (!data) return NULL;
+    const CLSID *codec = NULL;
+    if (size >= 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8)) codec = &CLSID_WICPngDecoder;
+    else if (size >= 3 && !memcmp(data, "\xff\xd8\xff", 3)) codec = &CLSID_WICJpegDecoder;
+    else if (size >= 6 && (!memcmp(data, "GIF87a", 6) || !memcmp(data, "GIF89a", 6)))
+        codec = &CLSID_WICGifDecoder;
+    else if (size >= 2 && !memcmp(data, "BM", 2)) codec = &CLSID_WICBmpDecoder;
     IWICImagingFactory *factory = NULL;
+    IWICStream *source = NULL;
     IWICBitmapDecoder *decoder = NULL;
     IWICBitmapFrameDecode *frame = NULL;
     IWICBitmapScaler *scale = NULL;
     IWICFormatConverter *conv = NULL;
     HBITMAP bitmap = NULL;
     UINT w, h;
-    if (!GetFileInformationByHandle(file, &info) || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ||
-        info.nFileSizeHigh || !info.nFileSizeLow || info.nFileSizeLow > 16u*1024*1024) goto done;
-    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+    if (!codec || size > 8u*1024*1024 ||
+        FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
                                 &IID_IWICImagingFactory, (void **)&factory)) ||
-        FAILED(IWICImagingFactory_CreateDecoderFromFileHandle(factory, (ULONG_PTR)file,
-               &GUID_VendorMicrosoft, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(IWICImagingFactory_CreateStream(factory, &source)) ||
+        FAILED(IWICStream_InitializeFromMemory(source, data, (DWORD)size)) ||
+        FAILED(CoCreateInstance(codec, NULL, CLSCTX_INPROC_SERVER, &IID_IWICBitmapDecoder, (void **)&decoder)) ||
+        FAILED(IWICBitmapDecoder_Initialize(decoder, (IStream *)source, WICDecodeMetadataCacheOnDemand)) ||
         FAILED(IWICBitmapDecoder_GetFrame(decoder, 0, &frame)) ||
         FAILED(IWICBitmapFrameDecode_GetSize(frame, &w, &h)) ||
-        !w || !h || w > 16384 || h > 16384 || (uint64_t)w*h > 16000000) goto done;
+        !w || !h || w > 8192 || h > 8192 || (uint64_t)w*h > 16000000) goto done;
     UINT longest = w > h ? w : h;
     if (longest > 96) {
         w = (w*96 + longest-1)/longest;
@@ -353,7 +354,8 @@ done:
     if (frame) IWICBitmapFrameDecode_Release(frame);
     if (decoder) IWICBitmapDecoder_Release(decoder);
     if (factory) IWICImagingFactory_Release(factory);
-    CloseHandle(file);
+    if (source) IWICStream_Release(source);
+    SGFree(data);
     return bitmap;
 }
 

@@ -539,3 +539,120 @@ func TestDeliveryDisplayGroupIsNotAnActionKey(t *testing.T) {
 		}
 	}
 }
+
+func TestNativePauseDeliveryResendsOnlyTheSelectedTarget(t *testing.T) {
+	a, b, c := device(t), device(t), device(t)
+	for _, d := range []*Device{a, b, c} {
+		enable(t, d)
+	}
+	for _, d := range []*Device{b, c} {
+		paired(t, a, d)
+		handshake(t, a, d, "lan")
+	}
+	path := filepath.Join(t.TempDir(), "paused.txt")
+	data := bytes.Repeat([]byte("synthetic transfer\n"), 16<<10)
+	if e := os.WriteFile(path, data, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := a.PublishFile(path); e != nil {
+		t.Fatal(e)
+	}
+	p, e := NativeForHost(a, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer p.Close()
+	rows := a.outgoing()
+	var target deliveryRow
+	for _, r := range rows {
+		if r.Pin == b.Pin {
+			target = r
+		}
+	}
+	control := func(panel *Panel, action, id, pin string) bool {
+		t.Helper()
+		raw, _ := json.Marshal(controlCommand{Action: action, ItemID: id, Peer: Peer{Pin: pin}})
+		var reply struct{ OK bool }
+		if err := json.Unmarshal([]byte(panel.ControlJSON(string(raw))), &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply.OK
+	}
+	if target.ID == "" || control(p, "pauseDelivery", target.ID, c.Pin) {
+		t.Fatal("pause did not enforce the target")
+	}
+	tx, rx := net.Pipe()
+	defer rx.Close()
+	if err := rx.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	grant := a.cfg.Peers[b.Pin].audience()
+	done := make(chan error, 1)
+	go func() {
+		defer tx.Close()
+		done <- a.offer(tx, b.Pin, "lan", grant, new(int))
+	}()
+	var offered []manifest
+	if err := recv(rx, &offered); err != nil || len(offered) != 1 {
+		t.Fatal(offered, err)
+	}
+	if err := send(rx, []string{offered[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.CopyN(io.Discard, rx, 48<<10); err != nil {
+		t.Fatal(err)
+	}
+	if !control(p, "pauseDelivery", target.ID, b.Pin) {
+		t.Fatal("running delivery could not be paused")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("paused stream reported completion")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pause left the original connection blocked")
+	}
+
+	handshake(t, a, c, "lan")
+	if len(c.items(false)) != 1 {
+		t.Fatal("pause prevented the other device from receiving")
+	}
+	reopened, e := Open(a.root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	resumed, e := NativeForHost(reopened, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer resumed.Close()
+	enable(t, reopened)
+	handshake(t, reopened, b, "lan")
+	rows = reopened.outgoing()
+	if len(b.items(false)) != 0 || len(rows) != 1 || rows[0].Status != "paused" {
+		t.Fatal("pause did not survive reopen", rows)
+	}
+	if !control(resumed, "resumeDelivery", target.ID, b.Pin) {
+		t.Fatal("cannot continue a paused delivery")
+	}
+	handshake(t, reopened, b, "lan")
+	items := b.items(false)
+	if len(items) != 1 || items[0].From != a.Pin {
+		t.Fatal("delivery was not stored with its authenticated source", items)
+	}
+	preview, err := b.ReceiptPreview(items[0].ID)
+	if err != nil || !bytes.Equal(preview, data) {
+		t.Fatal("continued delivery did not restart from byte zero", err)
+	}
+	payload, err := b.Export(items[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(payload, bytes.Repeat([]byte{0}, len(data)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ReceiptPreview(items[0].ID); err == nil {
+		t.Fatal("modified receipt was exposed as a preview")
+	}
+}

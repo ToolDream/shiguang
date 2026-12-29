@@ -289,6 +289,9 @@ func (d *Device) installWithProof(dir, tmp string, it Item, p *inboxProof) error
 				if has(old.held, a) {
 					it.held = append(it.held, a)
 				}
+				if has(old.Paused, a) {
+					it.Paused = append(it.Paused, a)
+				}
 			}
 		}
 	}

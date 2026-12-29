@@ -20,7 +20,7 @@ proc installUpdate(dir, root: string; gate: uint): int =
     raise newException(ValueError, "update helper rejected candidate order")
   # Give the user a known, separately runnable repair entry before publishing
   # the transaction. Do not rotate or delete it while a transaction is pending.
-  let helper = checkedHelper(getAppFilename(), previous)
+  let helper = checkedHelper(updateAppFile(), previous)
   ensureRecoveryEntry(dir, helper, prior, proof, UpdatePublicKey)
   let recoveryPin = pinUpdateDir(dir / RecoveryDir)
   defer: unpinUpdateDir(recoveryPin)
@@ -47,6 +47,7 @@ proc installUpdate(dir, root: string; gate: uint): int =
     if canRecover: recoverInstall(dir, UpdatePublicKey, requirePrior = true)
 
 proc recoverManually(root: string): int =
+  var message: string
   try:
     if root.extractFilename != RecoveryDir:
       raise newException(ValueError, "请从拾光目录下的 Shiguang-Recovery 运行恢复程序。")
@@ -60,27 +61,30 @@ proc recoverManually(root: string): int =
     let gate = enterUpdateGate(data, dir, 0)
     if gate == 0: raise newException(IOError, "拾光或更新助手正在运行，退出后再试。")
     defer: closeUpdateHandle(gate)
-    if not interrupted(dir):
-      showRecoveryResult("没有需要恢复的更新。")
-      return 0
-    let prior = journalPrior(dir, UpdatePublicKey).build
-    let candidate = journalManifest(dir, UpdatePublicKey).build
-    if not accepts(prior, ucTest, candidate):
-      raise newException(ValueError, "恢复事务的已签名版本顺序无效。")
-    recoverInstall(dir, UpdatePublicKey, requirePrior = true)
-    showRecoveryResult("更新状态已恢复。请重新打开拾光。")
+    if interrupted(dir):
+      let prior = journalPrior(dir, UpdatePublicKey).build
+      let candidate = journalManifest(dir, UpdatePublicKey).build
+      if not accepts(prior, ucTest, candidate):
+        raise newException(ValueError, "恢复事务的已签名版本顺序无效。")
+      recoverInstall(dir, UpdatePublicKey, requirePrior = true)
+      message = "更新状态已恢复。请重新打开拾光。"
+    else:
+      message = "没有需要恢复的更新。"
   except CatchableError as e:
-    showRecoveryResult("无法恢复，已保留更新事务。\n" & e.msg, error = true)
+    message = "无法恢复，已保留更新事务。\n" & e.msg
     result = 1
+  showRecoveryResult(message, error = result != 0)
 
 proc main(): int =
-  let root = getAppDir()
-  if paramCount() == 0 and getAppFilename().extractFilename == RecoveryExe:
-    return recoverManually(root)
-  if paramCount() != 4 or paramStr(1) != "--install": return 1
+  var root: string
   try:
-    let dir = paramStr(4)
-    if not dir.isAbsolute: return 1
+    let app = updateAppFile()
+    if paramCount() == 0 and app.extractFilename == RecoveryExe:
+      # Keep diagnostics out of the signed standalone recovery directory.
+      return recoverManually(app.parentDir)
+    if paramCount() != 4 or paramStr(1) != "--install": return 1
+    root = app.parentDir
+    let dir = updatePath(paramStr(4))
     let dirPin = pinUpdateDir(dir)
     defer: unpinUpdateDir(dirPin)
     let workPin = pinUpdateDir(root)
@@ -103,8 +107,9 @@ proc main(): int =
     else:
       writeDurable(root / "result.txt", "Update not confirmed. Use Shiguang-Recovery if needed.\n")
   except CatchableError as e:
-    try: writeDurable(root / "result.txt", e.msg & "\n")
-    except CatchableError: discard
+    if root.len != 0:
+      try: writeDurable(root / "result.txt", e.msg & "\n")
+      except CatchableError: discard
     result = 1
 
 when isMainModule:

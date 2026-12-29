@@ -32,6 +32,7 @@ type Panel struct {
 	paused, wanted, closed bool
 	notice                 string
 	gated, mobile          bool
+	nativeDesktop          bool
 }
 type publicPeer struct {
 	Pin, Address, Mode, Status string
@@ -55,7 +56,8 @@ func NativeForHost(d *Device, gated bool) (*Panel, error) {
 }
 func NativeForMobile(d *Device) (*Panel, error) { return newPanel(d, false, true, false) }
 func newPanel(d *Device, gated, mobile, withHTTP bool) (*Panel, error) {
-	p := &Panel{mobile: mobile, paused: mobile, gated: gated, Device: d, Run: NewRuntime(d)}
+	p := &Panel{mobile: mobile, paused: mobile, gated: gated, nativeDesktop: !mobile && !withHTTP,
+		Device: d, Run: NewRuntime(d)}
 	if mobile {
 		var unclean bool
 		p.wanted, unclean = d.mobileRecovery()
@@ -219,6 +221,16 @@ func (p *Panel) applyControl(cmd controlCommand) (string, int, error) {
 		err = d.cancelDelivery(cmd.ItemID, cmd.Peer.Pin)
 		if err == nil {
 			p.notice = "已停止向该设备继续投递；若对方已经接收，文件不会被撤回。"
+		}
+	case "pauseDelivery", "resumeDelivery", "retryDelivery":
+		if !p.nativeDesktop {
+			err = denied
+			break
+		}
+		if cmd.Action == "retryDelivery" {
+			err = p.Run.retryDelivery(cmd.ItemID, cmd.Peer.Pin)
+		} else {
+			err = d.pauseDelivery(cmd.ItemID, cmd.Peer.Pin, cmd.Action == "pauseDelivery")
 		}
 	case "revoke":
 		err = d.Revoke(cmd.Peer.Pin)

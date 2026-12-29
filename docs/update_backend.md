@@ -30,7 +30,7 @@
 `installReady` 表示它已经下载并验证完成、正在等待空闲自动重启；`result` 是本轮结果
 （`rrNone`/`rrChecking`/`rrUpToDate`/`rrCandidate`/`rrCheckFailed`/`rrDownloadFailed`/`rrInstallFailed`），
 与旧候选是否仍可手动安装无关。设置页按 `result` 显示本轮结果，不解析 `error` 字符串。
-`failure` 是本轮未能完成的**结构化**原因（`ufNone`、`ufInstalledInventory`、`ufNetwork`、
+`failure` 是本轮未能完成的**结构化**原因（`ufNone`、`ufInstalledInventory`、`ufInstalledIo`、`ufNetwork`、
 `ufRemoteSignature`、`ufPersistence`、`ufInternal`）；设置页只按这个枚举映射本地化说明
 （`checkFailureText`），绝不根据 `error` 文本决定分支或文案。
 托盘只在 `upReady` 显示「重启更新」。
@@ -60,11 +60,14 @@
   当前目录缺少任一库存文件、库存不是本次运行的构建、或签名无法验证时，本轮检查以
   `failure = ufInstalledInventory` 阻断：不会当成「已是最新版本」，不下载、不授权自动安装，
   也不放宽任何校验；设置页提示退出并完整解压官方便携包（不要只替换 EXE）。
+  文件访问失败（`ufInstalledIo`）也阻断更新，设置页提示检查目录权限和文件占用。
   远端发布验签失败（`ufRemoteSignature`）与网络/响应失败（`ufNetwork`）分别报告，不混为一谈。
 - 助手等旧进程退出后，在第一次替换前持久化新旧签名库存、备份、目录绑定及独立恢复入口。
   普通启动、助手和新 EXE 使用同一独占文件句柄（白名单继承）；恢复时重新独占打开，
   不需要输入参数。Windows 锁住本地目录链，并用同一个文件句柄验摘要/改名；
   晋升和回滚不覆盖未知插入文件。请从自己的本地便携目录运行，不要在不同 Windows 用户共用的可写目录自动安装。
+  Windows 更新链使用规范的本地绝对路径访问库存、暂存和事务目录。即使库存在较深目录超出
+  MAX_PATH，也不依赖系统长路径策略。目录仍须通过原有的文件身份和重解析点检查。
 - 新 EXE 创建控制器、设置宿主和托盘后进入实际消息泵。第一次专用消息发 ready 并等待放行，
   处理后续专用消息才回 ACK。助手收到 ACK 且新进程仍运行后才提交；这只验证该启动节点，
   不保证应用以后不会崩溃。失败时助手停止自己启动的子进程再回滚；不会自动启动旧版。
@@ -78,3 +81,6 @@
   本机制不保护已控制当前 Windows 账户或可执行目录的恶意程序。
 
 Windows CI 额外包含 `update-busy` 回归和两项独立进程握手用例；它们不替代真实桌面从公共下载入口进行的更新验收。
+
+旧版如果在深目录已卡在检查阶段，可退出拾光，从官方 Release 下载并将完整 Windows ZIP 解压到一个新的短本地目录，
+再运行其中的 `shiguang.exe`。旧版缺少签名库存时也按同样方式迁移。新目录会继续使用当前账户的更新设置。

@@ -178,8 +178,13 @@ suite "install transaction":
 
   test "first-install A can update to rolling B and roll back with only local proofs":
     let root = createTempDir("sg-rolling-offline-", "")
-    defer: removeDir(root)
-    let dir = root / "installed"
+    when defined(windows):
+      let installRoot = updatePath(root)
+      let dir = installRoot / repeat('a', 244 - root.len)
+    else:
+      let installRoot = root
+      let dir = root / "installed"
+    defer: removeDir(installRoot)
     let stage = root / "staged"
     let a = verifyManifest(RollingKey, RollingAManifest, RollingASignature)
     let b = verifyManifest(RollingKey, RollingBManifest, RollingBSignature)

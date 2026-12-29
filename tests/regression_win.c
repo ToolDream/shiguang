@@ -1666,11 +1666,11 @@ static void settings_nested_style_test(void) {
     assert(GetClientRect(window, &client) && client.right == win_w && client.bottom == win_h);
 
     // Mirror Leaf's unified full-width title bar tree:
-    // theme -> settings -> caption-row (caption + min + close) + caption-divider + workspace (sidebar + body).
+    // theme -> settings -> caption-row (caption + min + close) + workspace (sidebar + body).
     int cap_h = MulDiv(44, dpi, 96);
     int btn_w = MulDiv(44, dpi, 96);
     int side_w = MulDiv(180, dpi, 96);
-    int body_y = cap_h + MulDiv(1, dpi, 96);
+    int body_y = cap_h;
     int body_h = win_h - body_y;
     HWND theme = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
         0, 0, win_w, win_h, window, NULL, instance, NULL);
@@ -1678,15 +1678,12 @@ static void settings_nested_style_test(void) {
         0, 0, win_w, win_h, theme, NULL, instance, NULL);
     HWND caption_row = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
         0, 0, win_w, cap_h, root, NULL, instance, NULL);
-    HWND title = CreateWindowExW(0, L"STATIC", L"拾光截图 · 设置", WS_CHILD | WS_VISIBLE,
+    HWND title = CreateWindowExW(0, L"STATIC", L"拾光截图", WS_CHILD | WS_VISIBLE,
         0, 0, win_w - btn_w * 2, cap_h, caption_row, NULL, instance, NULL);
     HWND cap_min = CreateWindowExW(0, L"BUTTON", L"最小化", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         win_w - btn_w * 2, 0, btn_w, cap_h, caption_row, NULL, instance, NULL);
     HWND cap_close = CreateWindowExW(0, L"BUTTON", L"关闭", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         win_w - btn_w, 0, btn_w, cap_h, caption_row, NULL, instance, NULL);
-    HWND cap_divider = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-        0, cap_h, win_w, MulDiv(1, dpi, 96), root, NULL, instance, NULL);
-    assert(SetPropW(cap_divider, leaf_ui_role_key, (HANDLE)(uintptr_t)LEAF_ROLE_SEPARATOR));
     HWND workspace = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
         0, body_y, win_w, body_h, root, NULL, instance, NULL);
     HWND sidebar = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
@@ -1704,18 +1701,17 @@ static void settings_nested_style_test(void) {
     HWND body = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
         side_w, 0, win_w - side_w, body_h, workspace, NULL, instance, NULL);
 
-    HWND general_card = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+    HWND preferences = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
         MulDiv(16, dpi, 96), MulDiv(76, dpi, 96), MulDiv(468, dpi, 96), MulDiv(178, dpi, 96),
         body, NULL, instance, NULL);
-    assert(SetPropW(general_card, leaf_ui_role_key, (HANDLE)(uintptr_t)LEAF_ROLE_CARD));
     HWND shortcut_row = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
         MulDiv(16, dpi, 96), MulDiv(56, dpi, 96), MulDiv(436, dpi, 96), MulDiv(34, dpi, 96),
-        general_card, NULL, instance, NULL);
+        preferences, NULL, instance, NULL);
     HWND change = CreateWindowExW(0, L"BUTTON", L"更改", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         MulDiv(348, dpi, 96), 0, MulDiv(88, dpi, 96), MulDiv(34, dpi, 96), shortcut_row, NULL, instance, NULL);
     HWND startup_row = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
         MulDiv(16, dpi, 96), MulDiv(112, dpi, 96), MulDiv(436, dpi, 96), MulDiv(40, dpi, 96),
-        general_card, NULL, instance, NULL);
+        preferences, NULL, instance, NULL);
     HWND startup = CreateWindowExW(0, L"BUTTON", L"登录 Windows 时启动拾光",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
         MulDiv(392, dpi, 96), MulDiv(6, dpi, 96), MulDiv(44, dpi, 96), MulDiv(28, dpi, 96),
@@ -1723,7 +1719,7 @@ static void settings_nested_style_test(void) {
     HWND tray_note = CreateWindowExW(0, L"STATIC", L"关闭设置窗口后，拾光仍在托盘待命。", WS_CHILD | WS_VISIBLE,
         MulDiv(16, dpi, 96), body_h - MulDiv(42, dpi, 96), MulDiv(468, dpi, 96), MulDiv(26, dpi, 96),
         body, NULL, instance, NULL);
-    assert(title && cap_min && cap_close && cap_divider && nav_general && nav_update &&
+    assert(title && cap_min && cap_close && nav_general && nav_update &&
            quit && change && startup && tray_note);
 
     const SettingsPalette saved_palette = settings_colors;
@@ -1731,17 +1727,15 @@ static void settings_nested_style_test(void) {
     settings_colors = settings_palette(FALSE, FALSE);
     settings_colors_ready = TRUE;
     sg_style_settings();
-    assert(settings_title == title && settings_brand == NULL);
+    assert(settings_title == title);
     assert((DWORD_PTR)GetPropW(cap_min, settings_face_key) == SETTINGS_MIN);
     assert((DWORD_PTR)GetPropW(cap_close, settings_face_key) == SETTINGS_CLOSE);
     assert((DWORD_PTR)GetPropW(nav_general, settings_face_key) == SETTINGS_NAV_ACTIVE);
     assert((DWORD_PTR)GetPropW(nav_update, settings_face_key) == SETTINGS_NAV_IDLE);
     assert((DWORD_PTR)GetPropW(change, settings_face_key) == SETTINGS_SECONDARY_BTN);
     assert((DWORD_PTR)GetPropW(startup, settings_face_key) == SETTINGS_SWITCH);
-    assert((uintptr_t)GetPropW(sidebar, settings_bg_key) == BG_SIDEBAR);
-    assert((uintptr_t)GetPropW(general_card, settings_bg_key) == BG_CARD);
-    // Paint probe: the window erase path and the card/sidebar faces only ever produce palette
-    // colours, so a screenshot band with a foreign colour cannot come from this drawing.
+    assert((DWORD_PTR)GetPropW(quit, settings_face_key) == SETTINGS_QUIT);
+    // The non-control areas of the page use the same paper tone.
     {
         HDC probe = CreateCompatibleDC(NULL);
         RECT whole;
@@ -1765,19 +1759,11 @@ static void settings_nested_style_test(void) {
         DeleteObject(pdib);
         DeleteDC(probe);
     }
-    assert_rendered_pixel(sidebar, MulDiv(60, dpi, 96), MulDiv(200, dpi, 96), settings_colors.sidebar);
-    assert_rendered_pixel(general_card, MulDiv(100, dpi, 96), MulDiv(60, dpi, 96), settings_colors.card);
+    assert_rendered_pixel(sidebar, MulDiv(60, dpi, 96), MulDiv(200, dpi, 96), settings_colors.surface);
+    assert_rendered_pixel(sidebar, side_w - 1, MulDiv(200, dpi, 96), settings_colors.card_edge);
+    assert_rendered_pixel(preferences, MulDiv(100, dpi, 96), MulDiv(60, dpi, 96), settings_colors.surface);
     assert(SetWindowTextW(change, L"取消录入"));
     assert_rendered_pixel(change, MulDiv(6, dpi, 96), MulDiv(6, dpi, 96), settings_colors.surface);
-    // A 34 DIP hit row paints a tighter face: the top band stays the card surface while
-    // the middle keeps the button surface, so the row reads lighter without losing clicks.
-    {
-        RECT cb;
-        assert(GetClientRect(change, &cb));
-        assert_rendered_pixel(change, (cb.left + cb.right) / 2, 1, settings_colors.card);
-        assert_rendered_pixel(change, MulDiv(6, dpi, 96), (cb.top + cb.bottom) / 2,
-                              settings_colors.surface);
-    }
 
     // Unified title bar hit-testing: brand & blank areas drag (HTCAPTION), buttons & body controls do not.
     RECT title_r, min_r, close_r, nav_r;
@@ -1800,17 +1786,14 @@ static void settings_nested_style_test(void) {
     assert(SendMessageW(window, WM_NCHITTEST, 0,
         MAKELPARAM((nav_r.left + nav_r.right) / 2, (nav_r.top + nav_r.bottom) / 2)) == HTCLIENT);
 
-    // The selected band fills the row from its left edge; the accent bar itself is inset 3 DIP
-    // (x = 3..6) so it clears the focus ring, and the 3 DIP band above stays the sidebar colour.
-    assert_rendered_pixel(nav_general, 1, MulDiv(18, dpi, 96), settings_colors.active);
-    assert_rendered_pixel(nav_general, MulDiv(4, dpi, 96), MulDiv(18, dpi, 96), settings_colors.accent);
-    // The 36 DIP nav row keeps its hit area but paints a 30 DIP band, narrower indicator.
-    {
-        RECT nb;
-        assert(GetClientRect(nav_general, &nb));
-        assert(nb.bottom - nb.top == MulDiv(36, dpi, 96));
-        assert_rendered_pixel(nav_general, (nb.left + nb.right) / 2, 1, settings_colors.sidebar);
-    }
+    // The selected tab fills a rounded 36 DIP row with an uninterrupted left edge.
+    assert_rendered_pixel(nav_general, 0, 0, settings_colors.surface);
+    for (int x = 1; x <= 7; ++x)
+        assert_rendered_pixel(nav_general, MulDiv(x, dpi, 96), MulDiv(18, dpi, 96), settings_colors.active);
+    RECT nb;
+    assert(GetClientRect(nav_general, &nb) && nb.bottom - nb.top == MulDiv(36, dpi, 96));
+    assert_rendered_pixel(nav_general, nb.right / 2, 1, settings_colors.active);
+
     // Caption buttons: transparent at rest; hover and pressed preserve rounded pill corners
     // (glyph SSAA blit must stay centered and never overwrite corners or HC border).
     {
@@ -1898,18 +1881,17 @@ static void settings_nested_style_test(void) {
         }
     }
 
-    // Simulate switching to the Software Update tab: destroy General card, mount Update controls.
-    assert(DestroyWindow(general_card));
+    // Replace the general rows with the controls on the Software Update tab.
+    assert(DestroyWindow(preferences));
     assert(DestroyWindow(tray_note));
     HWND upd_title = CreateWindowExW(0, L"STATIC", L"软件更新", WS_CHILD | WS_VISIBLE,
         20, 20, MulDiv(104, dpi, 96), MulDiv(26, dpi, 96), body, NULL, instance, NULL);
     HWND upd_ver = CreateWindowExW(0, L"STATIC", L"当前版本 dev-7fd455b1a2b3 测试版", WS_CHILD | WS_VISIBLE,
         MulDiv(136, dpi, 96), 24, MulDiv(344, dpi, 96), MulDiv(20, dpi, 96), body, NULL, instance, NULL);
-    HWND upd_card = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+    HWND update_rows = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
         20, 60, MulDiv(460, dpi, 96), MulDiv(132, dpi, 96), body, NULL, instance, NULL);
-    assert(SetPropW(upd_card, leaf_ui_role_key, (HANDLE)(uintptr_t)LEAF_ROLE_CARD));
     HWND ch_row = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
-        16, 16, MulDiv(428, dpi, 96), MulDiv(36, dpi, 96), upd_card, NULL, instance, NULL);
+        16, 16, MulDiv(428, dpi, 96), MulDiv(36, dpi, 96), update_rows, NULL, instance, NULL);
     HWND ch_wrap = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
         MulDiv(280, dpi, 96), 0, MulDiv(148, dpi, 96), MulDiv(36, dpi, 96), ch_row, NULL, instance, NULL);
     HWND channel = CreateWindowExW(0, L"BUTTON", L"测试版", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
@@ -1918,14 +1900,13 @@ static void settings_nested_style_test(void) {
     HWND auto_dl = CreateWindowExW(0, L"BUTTON", L"自动下载更新",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
         MulDiv(384, dpi, 96), MulDiv(80, dpi, 96), MulDiv(44, dpi, 96), MulDiv(28, dpi, 96),
-        upd_card, NULL, instance, NULL);
-    HWND banner = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+        update_rows, NULL, instance, NULL);
+    HWND update_status = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
         20, 204, MulDiv(460, dpi, 96), MulDiv(74, dpi, 96), body, NULL, instance, NULL);
-    assert(SetPropW(banner, leaf_ui_role_key, (HANDLE)(uintptr_t)LEAF_ROLE_CARD));
     HWND ready_lbl = CreateWindowExW(0, L"STATIC", L"新版本已就绪", WS_CHILD | WS_VISIBLE,
-        16, 16, MulDiv(240, dpi, 96), MulDiv(22, dpi, 96), banner, NULL, instance, NULL);
+        16, 16, MulDiv(240, dpi, 96), MulDiv(22, dpi, 96), update_status, NULL, instance, NULL);
     HWND restart = CreateWindowExW(0, L"BUTTON", L"重启更新", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        MulDiv(340, dpi, 96), 16, MulDiv(104, dpi, 96), MulDiv(36, dpi, 96), banner, NULL, instance, NULL);
+        MulDiv(340, dpi, 96), 16, MulDiv(104, dpi, 96), MulDiv(36, dpi, 96), update_status, NULL, instance, NULL);
     assert(upd_title && upd_ver && channel && auto_dl && ready_lbl && restart);
 
     SendMessageW(auto_dl, BM_SETCHECK, BST_CHECKED, 0);
@@ -1935,9 +1916,8 @@ static void settings_nested_style_test(void) {
     assert((DWORD_PTR)GetPropW(channel, settings_face_key) == SETTINGS_SELECT_TRIGGER);
     assert((DWORD_PTR)GetPropW(auto_dl, settings_face_key) == SETTINGS_SWITCH);
     assert((DWORD_PTR)GetPropW(restart, settings_face_key) == SETTINGS_ACCENT_BTN);
-    assert((uintptr_t)GetPropW(banner, settings_bg_key) == BG_BANNER);
 
-    // Styled select trigger (including dropdown chevron), switch pill, ready banner, accent CTA, and focus ring.
+    // Styled select trigger, switch, ready status and primary action.
     assert_rendered_pixel(channel, MulDiv(6, dpi, 96), MulDiv(6, dpi, 96), settings_colors.surface);
     {
         HDC probe = CreateCompatibleDC(NULL);
@@ -1961,36 +1941,32 @@ static void settings_nested_style_test(void) {
         DeleteDC(probe);
     }
     assert_rendered_pixel(auto_dl, MulDiv(44, dpi, 96) - MulDiv(28, dpi, 96), MulDiv(14, dpi, 96), settings_colors.accent);
-    // OFF in dark mode: the rail keeps its hairline fill and the knob is softened. Geometry at
-    // 96 DPI: 44 DIP control, 34x17 track right-aligned (ox=10), 3 DIP pad, 11 DIP knob at x=13..24.
-    // Sample the knob centre (19) and an interior rail pixel with no thumb (36).
+    // The switch keeps a 44x28 hit target and a right-aligned 38x22 track.
     {
         const SettingsPalette saved_switch = settings_colors;
         settings_colors = settings_palette(TRUE, FALSE);
         SendMessageW(auto_dl, BM_SETCHECK, BST_UNCHECKED, 0);
         RECT sb;
         assert(GetClientRect(auto_dl, &sb));
-        int mid_y = (sb.top + sb.bottom) / 2;
-        assert_rendered_pixel(auto_dl, MulDiv(8, dpi, 96), mid_y, settings_colors.card);
-        assert_rendered_pixel(auto_dl, MulDiv(36, dpi, 96), mid_y, settings_colors.card_edge);
-        assert_rendered_pixel(auto_dl, MulDiv(19, dpi, 96), mid_y, settings_colors.ink);
+        assert(sb.right == MulDiv(44, dpi, 96) && sb.bottom == MulDiv(28, dpi, 96));
+        int y = sb.bottom / 2;
+        assert_rendered_pixel(auto_dl, MulDiv(4, dpi, 96), y, settings_colors.surface);
+        assert_rendered_pixel(auto_dl, MulDiv(36, dpi, 96), y, settings_colors.edge);
+        assert_rendered_pixel(auto_dl, MulDiv(17, dpi, 96), y, RGB(255, 255, 255));
+        force_hot_window = auto_dl;
+        assert_rendered_pixel(auto_dl, MulDiv(36, dpi, 96), y, settings_colors.edge);
+        force_hot_window = NULL;
+        SendMessageW(auto_dl, BM_SETCHECK, BST_CHECKED, 0);
+        assert_rendered_pixel(auto_dl, MulDiv(17, dpi, 96), y, settings_colors.accent);
+        assert_rendered_pixel(auto_dl, MulDiv(33, dpi, 96), y, settings_colors.accent_ink);
         settings_colors = saved_switch;
     }
-    SendMessageW(auto_dl, BM_SETCHECK, BST_CHECKED, 0);
-    // The switch keeps its 44x28 click target but paints a slimmer 34x17 track.
-    {
-        RECT sb;
-        assert(GetClientRect(auto_dl, &sb));
-        assert(sb.right - sb.left == MulDiv(44, dpi, 96) && sb.bottom - sb.top == MulDiv(28, dpi, 96));
-        assert_rendered_pixel(auto_dl, MulDiv(8, dpi, 96), (sb.top + sb.bottom) / 2, settings_colors.card);
-        assert_rendered_pixel(auto_dl, MulDiv(12, dpi, 96), (sb.top + sb.bottom) / 2, settings_colors.accent);
-    }
-    assert_rendered_pixel(banner, MulDiv(10, dpi, 96), MulDiv(10, dpi, 96), settings_colors.banner);
+    assert_rendered_pixel(update_status, MulDiv(10, dpi, 96), MulDiv(10, dpi, 96), settings_colors.surface);
     assert_rendered_pixel(restart, MulDiv(10, dpi, 96), MulDiv(10, dpi, 96), settings_colors.accent);
     settings_button_draw_test(restart, dpi);
-    settings_hover_test(restart, 0);
+    settings_hover_test(restart, 1);
     settings_hover_test(channel, 1);
-    settings_hover_test(auto_dl, 0);
+    settings_hover_test(auto_dl, 1);
     settings_colors = settings_palette(FALSE, TRUE);
     settings_hover_test(restart, 1);
     settings_colors = settings_palette(FALSE, FALSE);
@@ -2001,25 +1977,16 @@ static void settings_nested_style_test(void) {
     SetFocus(nav_general);
     assert(GetFocus() == nav_general);
     assert(!(SendMessageW(nav_general, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS));
-    // Focus ring hugs the painted 30 DIP nav band (1 px inside it), not the 36 DIP click row,
-    // and never fills the idle tab as selected.
-    // Do not move the user's cursor: unselected nav paints hover if the live cursor happens to
-    // rest over it (desktop_win.c: hot && !hc ? c->hover : bg), never the selected active fill.
-    // Selected nav in non-HC ignores hover and only leaves active when BST_PUSHED is set.
+    // The keyboard focus ring belongs to the idle tab while the update tab stays selected.
+    force_hot_window = window;
     RECT nav_rect;
     assert(GetClientRect(nav_general, &nav_rect));
-    int nav_band_top = (nav_rect.bottom - nav_rect.top - MulDiv(30, dpi, 96)) / 2;
-    assert(nav_band_top > 0);
-    assert_rendered_pixel(nav_general, (nav_rect.left + nav_rect.right) / 2, nav_band_top + 1,
-                          settings_colors.focus);
-    assert(settings_colors.sidebar != settings_colors.active &&
-           settings_colors.hover != settings_colors.active);
-    COLORREF general_fill = sample_rendered_pixel(nav_general, MulDiv(6, dpi, 96), MulDiv(6, dpi, 96));
-    assert(general_fill != settings_colors.active);
-    assert(general_fill == settings_colors.sidebar || general_fill == settings_colors.hover);
-    assert(!(SendMessageW(nav_update, BM_GETSTATE, 0, 0) & BST_PUSHED));
-    COLORREF update_fill = sample_rendered_pixel(nav_update, MulDiv(6, dpi, 96), MulDiv(6, dpi, 96));
-    assert(update_fill == settings_colors.active && update_fill != general_fill);
+    assert_rendered_pixel(nav_general, nav_rect.right / 2, 1, settings_colors.focus);
+    assert_rendered_pixel(nav_general, nav_rect.right - MulDiv(12, dpi, 96), nav_rect.bottom / 2,
+                          settings_colors.surface);
+    assert_rendered_pixel(nav_update, nav_rect.right - MulDiv(12, dpi, 96), nav_rect.bottom / 2,
+                          settings_colors.active);
+    force_hot_window = NULL;
 
     // High Contrast popup colors must come from Windows system colors.
     settings_colors = settings_palette(FALSE, TRUE);
@@ -2058,9 +2025,9 @@ static void settings_caption_test(void) {
     assert((HICON)SendMessageW(window, WM_GETICON, ICON_BIG, 0) == large_icon);
     assert(GetClientRect(window, &after) && EqualRect(&content, &after));
     LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
-    assert(!(style & (WS_MAXIMIZEBOX | WS_THICKFRAME | WS_DLGFRAME)));
+    assert(!(style & (WS_MAXIMIZEBOX | WS_THICKFRAME | WS_DLGFRAME | WS_BORDER)));
     assert((style & (WS_SYSMENU | WS_MINIMIZEBOX)) == (WS_SYSMENU | WS_MINIMIZEBOX));
-    HWND title = CreateWindowExW(0, L"STATIC", L"拾光截图 · 设置", WS_CHILD | WS_VISIBLE,
+    HWND title = CreateWindowExW(0, L"STATIC", L"拾光截图", WS_CHILD | WS_VISIBLE,
         0, 0, 482, 44, window, NULL, instance, NULL);
     HWND min = CreateWindowExW(0, L"BUTTON", L"最小化", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         482, 0, 44, 44, window, NULL, instance, NULL);
@@ -2138,7 +2105,14 @@ static void settings_caption_test(void) {
     assert(!IsIconic(window) && IsWindowVisible(window));
     assert(GetWindowRect(window, &after) && EqualRect(&moved, &after));
 
-    tray_ready = TRUE;  // Use the real close handler without installing a tray icon.
+    tray_ready = TRUE;  // Exercise notification-area behavior without installing a tray icon.
+    sg_settings_caption(0);
+    assert(PeekMessageW(&message, window, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE));
+    DispatchMessageW(&message);
+    assert(IsWindowVisible(window) && IsIconic(window));
+    SendMessageW(window, WM_SYSCOMMAND, SC_RESTORE, 0);
+    assert(IsWindowVisible(window) && !IsIconic(window));
+    assert(GetWindowRect(window, &after) && EqualRect(&moved, &after));
     sg_settings_caption(1);
     assert(PeekMessageW(&message, window, WM_CLOSE, WM_CLOSE, PM_REMOVE));
     DispatchMessageW(&message);

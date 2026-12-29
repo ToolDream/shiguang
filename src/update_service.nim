@@ -10,6 +10,7 @@ type
   UpdateNetworkError = object of UpdateCheckError
   UpdateSignatureError = object of UpdateCheckError
   UpdateLocalInventoryError = object of UpdateCheckError
+  UpdateLocalIoError = object of UpdateCheckError
   Release = object
     manifest: VerifiedManifest
     body, signature: string
@@ -161,15 +162,15 @@ proc discover(input: WorkerInput; deadline: MonoTime): Option[Release] =
       "a qualifying update release failed signature or manifest verification")
 
 proc installedProof(input: WorkerInput): InventoryProofPair =
-  ## The running install's signed inventory is local trust material. Its absence or
-  ## any verification failure is one structured reason, never a network verdict and
-  ## never a reason to skip the check.
+  ## Missing or invalid trust material and file access failures both block installation.
   try:
-    let body = readBounded(input.installedDir / InventoryName, MaxManifestBytes)
-    let proof = readBounded(input.installedDir / InventoryProof, 128)
+    let body = readBounded(input.installedDir / InventoryName, MaxManifestBytes, missing = true)
+    let proof = readBounded(input.installedDir / InventoryProof, 128, missing = true)
     discard installedInventory(input.key, body, proof, input.installed)
     result = (body, proof)
-  except CatchableError as e:
+  except OSError, IOError:
+    raise newException(UpdateLocalIoError, getCurrentExceptionMsg())
+  except ValueError as e:
     raise newException(UpdateLocalInventoryError, e.msg)
 
 proc workerTurn(m: ptr WorkerMailbox) {.thread.} =
@@ -200,6 +201,9 @@ proc workerTurn(m: ptr WorkerMailbox) {.thread.} =
         raise
   except UpdateLocalInventoryError as e:
     outcome.failure = ufInstalledInventory
+    outcome.error = e.msg
+  except UpdateLocalIoError as e:
+    outcome.failure = ufInstalledIo
     outcome.error = e.msg
   except UpdateSignatureError as e:
     outcome.failure = ufRemoteSignature

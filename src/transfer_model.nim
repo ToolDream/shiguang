@@ -18,6 +18,7 @@ type
     name*: string
     size*: int64
     created*: int64
+    source*: string
 
   DeliveryRow* = object
     fileId*: string
@@ -30,6 +31,7 @@ type
     total*: int64
     created*: int64
     cancelable*: bool
+    retryable*: bool
 
   OutgoingGroup* = object
     fileId*: string
@@ -121,11 +123,19 @@ proc progressText*(sent, total: int64): string =
 proc progressPercent*(sent, total: int64): int =
   if total <= 0: return -1
   let clamped = max(0'i64, min(sent, total))
-  int((clamped * 100'i64) div total)
+  if clamped == total: return 100
+  min(99, int(100.0 * float64(clamped) / float64(total)))
 
 proc formatClock*(unixSeconds: int64): string =
   if unixSeconds <= 0 or unixSeconds >= 253402214400'i64: return ""
   fromUnix(unixSeconds).local.format("HH:mm")
+
+proc transferDay*(unixSeconds: int64, today: DateTime): string =
+  if unixSeconds <= 0 or unixSeconds >= 253402214400'i64: return "日期未知"
+  let day = fromUnix(unixSeconds).local.format("yyyy-MM-dd")
+  if day == today.format("yyyy-MM-dd"): "今天"
+  elif day == (today - 1.days).format("yyyy-MM-dd"): "昨天"
+  else: day
 
 proc modeLabel*(mode: string): string =
   case mode
@@ -175,7 +185,8 @@ proc parseTransferState*(raw: string): TransferState =
           id: id,
           name: (if name.len > 0: name else: "未命名文件"),
           size: intField(it, "Size", -1),
-          created: max(0'i64, intField(it, "Created", 0))))
+          created: max(0'i64, intField(it, "Created", 0)),
+          source: strField(it, "From")))
     if root.hasKey("Outgoing") and root["Outgoing"].kind == JArray:
       for r in root["Outgoing"]:
         let id = strField(r, "ID")
@@ -193,7 +204,8 @@ proc parseTransferState*(raw: string): TransferState =
           sent: max(0'i64, intField(r, "Sent", 0)),
           total: intField(r, "Total", -1),
           created: max(0'i64, intField(r, "Created", 0)),
-          cancelable: boolField(r, "Cancelable")))
+          cancelable: boolField(r, "Cancelable"),
+          retryable: boolField(r, "Retryable")))
   except CatchableError:
     result = TransferState()
 
@@ -215,6 +227,12 @@ proc resolveDevice*(device, pin: string, peerAddr: Table[string, string]): strin
     return peerAddr[pin]
   if pin.len > 0: return "指纹 " & shortPin(pin)
   "已批准设备"
+
+proc senderLabel*(item: InboxItem, peers: seq[PeerInfo]): string =
+  if not isHex64(item.source): return "来源未知"
+  for peer in peers:
+    if peer.pin == item.source and peer.address.len > 0: return peer.address
+  "指纹 " & shortPin(item.source)
 
 proc groupOutgoing*(rows: seq[DeliveryRow], peers: seq[PeerInfo]): seq[OutgoingGroup] =
   var peerAddr = initTable[string, string]()
@@ -254,7 +272,8 @@ proc buildFeed*(state: TransferState): seq[FeedEntry] =
   result.sort(proc(a, b: FeedEntry): int =
     if a.created != b.created: return cmp(b.created, a.created)
     if a.isOutgoing != b.isOutgoing: return (if a.isOutgoing: -1 else: 1)
-    cmp(a.name, b.name))
+    result = cmp(a.name, b.name)
+    if result == 0: result = cmp(a.key, b.key))
 
 proc connectionFact*(state: TransferState): string =
   if not state.loaded: return "共享状态不可用"
@@ -286,6 +305,7 @@ proc outgoingSubtitle*(group: OutgoingGroup): string =
     let label = case status
       of "received": (if counts.len == 1: "对方已确认收到" else: "已收到")
       of "cancelled": "已停止"
+      of "paused": "已暂停"
       of "waiting": "等待上线"
       of "unavailable": "源文件不可用"
       of "error": "发送失败"
@@ -302,6 +322,32 @@ proc activeProgressRow*(group: OutgoingGroup): tuple[hasRow: bool, row: Delivery
     if r.status == "confirming": return (true, r)
   (false, DeliveryRow())
 
+proc historyStatus*(group: OutgoingGroup, sharing: bool): string =
+  let active = activeProgressRow(group)
+  if active.hasRow and sharing:
+    if active.row.status == "confirming": return "待对方确认"
+    let pct = progressPercent(active.row.sent, active.row.total)
+    return if pct >= 0: "发送中 " & $pct & "%" else: "发送中"
+  var labels: seq[string]
+  for target in group.rows:
+    let label = case target.status
+      of "received": "已送达"
+      of "cancelled": "已停止"
+      of "paused": "已暂停"
+      of "error": "发送失败"
+      of "unavailable": "源文件不可用"
+      of "confirming": "待对方确认"
+      else: (if sharing: "等待上线" else: "共享已关闭")
+    if label notin labels: labels.add(label)
+  if labels.len == 0: ""
+  elif labels.len == 1: labels[0]
+  elif "已送达" in labels: "部分送达"
+  elif "发送失败" in labels: "部分失败"
+  elif "源文件不可用" in labels: "源文件不可用"
+  elif "已暂停" in labels: "部分暂停"
+  elif "已停止" in labels: "部分停止"
+  else: "等待投递"
+
 proc rowDetail*(row: DeliveryRow): string =
   case row.status
   of "sending": progressText(row.sent, row.total)
@@ -310,6 +356,7 @@ proc rowDetail*(row: DeliveryRow): string =
     if row.total >= 0: "对方已确认收到 · " & formatBytes(row.total)
     else: "对方已确认收到"
   of "cancelled": "已停止发送"
+  of "paused": "已暂停 · 继续时从头发送"
   of "unavailable": "源文件不可用"
   of "error":
     if row.sent > 0: "发送失败 · 已传 " & formatBytes(row.sent)
@@ -323,6 +370,13 @@ proc simpleActionJson*(action: string): string =
 
 proc cancelDeliveryJson*(itemId, pin: string): string =
   $(%*{"Action": "cancelDelivery", "ItemID": itemId, "Peer": {"Pin": pin}})
+
+proc pauseDeliveryJson*(itemId, pin: string; pause: bool): string =
+  $(%*{"Action": (if pause: "pauseDelivery" else: "resumeDelivery"),
+    "ItemID": itemId, "Peer": {"Pin": pin}})
+
+proc retryDeliveryJson*(itemId, pin: string): string =
+  $(%*{"Action": "retryDelivery", "ItemID": itemId, "Peer": {"Pin": pin}})
 
 proc revokeJson*(pin: string): string =
   $(%*{"Action": "revoke", "Peer": {"Pin": pin}})

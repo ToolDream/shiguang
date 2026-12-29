@@ -38,5 +38,6 @@ uint32_t sg_hotkey(void);
 int sg_record_hotkey(int recording);  // 0 if the foreground recorder could not start
 int sg_set_hotkey(uint32_t chord);  // 0 OK, 1 occupied, 2 could not persist, 3 invalid, 4 other
 void sg_exit(void);
+void sg_confirm_exit(void);
 void sg_fatal(const char *message);
 #endif

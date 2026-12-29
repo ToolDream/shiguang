@@ -76,8 +76,10 @@ type Item struct {
 	Snapshot   bool     `json:",omitempty"`
 	LANOnly    bool     `json:",omitempty"` // absent on legacy entries: count conservatively against WAN
 	Created    int64
+	From       string   `json:",omitempty"` // authenticated sender of the first inbox copy
 	Generation string   `json:",omitempty"` // local capture generation; never part of the v4 manifest
 	Audience   []string `json:",omitempty"`
+	Paused     []string `json:",omitempty"` // local outgoing grants withheld from offers
 }
 type config struct {
 	MobileResume bool   `json:",omitempty"` // written only after mobile networking stops cleanly

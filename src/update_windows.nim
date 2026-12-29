@@ -20,11 +20,12 @@ when defined(windows):
   proc childFinish*(child, ready, go, ack: uint; commit: cint): cint {.importc: "sg_update_child_finish".}
   proc reachStartupReady*(ready, go: uint): cint {.importc: "sg_update_startup_ready".}
   proc acknowledgeStartup*(ack: uint): cint {.importc: "sg_update_startup_ack".}
-  proc recoveryMessage(owner: pointer; message, caption: WideCString; flags: uint32): int32
-    {.stdcall, dynlib: "user32", importc: "MessageBoxW", header: "<windows.h>".}
+  proc recoveryMessage(caption, message: WideCString; flags: uint32): cint
+    {.cdecl, importc: "sg_update_recovery_message".}
   proc showRecoveryResult*(message: string; error = false) =
-    discard recoveryMessage(nil, newWideCString(message), newWideCString("拾光更新恢复"),
-                             if error: 0x10'u32 else: 0x40'u32)
+    if recoveryMessage(newWideCString("拾光更新恢复"), newWideCString(message),
+                       if error: 0x10'u32 else: 0x40'u32) == 0:
+      raise newException(IOError, "could not display the update recovery result")
 
   proc enterUpdateGate*(data, install: string; inherited: uint): uint =
     enterGate(newWideCString(data), newWideCString(install), inherited)
@@ -53,10 +54,21 @@ when defined(windows):
     result = uint(parseBiggestUInt(text))
     if result == 0: raise newException(ValueError, "invalid update handle")
 
+  proc moduleFilename(module: pointer; path: WideCString; capacity: uint32): uint32
+    {.stdcall, dynlib: "kernel32", importc: "GetModuleFileNameW".}
+
+  proc updateAppFile*(): string =
+    # GetModuleFileNameW returns the buffer capacity when the path is truncated.
+    let path = newWideCString(UpdatePathCapacity)
+    let length = moduleFilename(nil, path, UpdatePathCapacity)
+    if length == 0 or length >= UpdatePathCapacity:
+      raise newException(OSError, "could not identify the update executable path")
+    updatePath($path)
+
   proc updateGateDir*(): string =
     let base = getEnv("LOCALAPPDATA")
     if not base.isAbsolute: raise newException(ValueError, "LOCALAPPDATA unavailable")
-    result = base / "ToolDream" / "Shiguang"
+    result = updatePath(base / "ToolDream" / "Shiguang")
     createDir(result)
 
   proc updateDataDir*(): string =

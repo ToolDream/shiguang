@@ -258,29 +258,59 @@ func (r *Runtime) tick() {
 		}
 	}
 	for _, p := range peers {
-		if r.busy[p.Pin] || (p.Mode == "direct" && p.Address == "") {
-			continue
-		}
-		if p.Mode == "lan" {
-			if s, ok := r.seen[p.Pin]; ok {
-				p.Address = s.Address
-			}
-		}
-		r.busy[p.Pin] = true
-		r.wg.Add(1)
-		go func(ctx context.Context, p Peer) {
-			defer r.wg.Done()
-			started := time.Now()
-			e := r.connect(ctx, p)
-			if e != nil && ctx.Err() == nil {
-				r.d.recordFailure(epoch, p, "", started, e)
-			}
-			r.mu.Lock()
-			delete(r.busy, p.Pin)
-			r.mu.Unlock()
-		}(r.ctx, p)
+		r.schedulePeer(p, epoch)
 	}
 }
+
+// Caller holds r.mu and the listener is active.
+func (r *Runtime) schedulePeer(p Peer, epoch uint64) {
+	if r.busy[p.Pin] || (p.Mode == "direct" && p.Address == "") {
+		return
+	}
+	if s, ok := r.seen[p.Pin]; p.Mode == "lan" && ok {
+		p.Address = s.Address
+	}
+	r.busy[p.Pin] = true
+	r.wg.Add(1)
+	go func(ctx context.Context) {
+		defer r.wg.Done()
+		started := time.Now()
+		if err := r.connect(ctx, p); err != nil && ctx.Err() == nil {
+			r.d.recordFailure(epoch, p, "", started, err)
+		}
+		r.mu.Lock()
+		delete(r.busy, p.Pin)
+		r.mu.Unlock()
+	}(r.ctx)
+}
+
+func (r *Runtime) retryDelivery(id, pin string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.l == nil {
+		return errors.New("请先开启共享")
+	}
+	r.d.mu.Lock()
+	p := r.d.cfg.Peers[pin]
+	grant, epoch := p.audience(), r.d.epoch
+	found := false
+	for k, it := range r.d.entries {
+		if k == "out"+it.ID && it.canOffer(grant) && it.deliveryID(grant) == id {
+			found = true
+			break
+		}
+	}
+	r.d.mu.Unlock()
+	if grant == "" || !found {
+		return errors.New("本次投递已暂停或失效，请刷新")
+	}
+	if p.Mode == "direct" && p.Address == "" {
+		return errors.New("等待对方主动连接")
+	}
+	r.schedulePeer(p, epoch)
+	return nil
+}
+
 func (r *Runtime) connect(ctx context.Context, p Peer) error {
 	var c net.Conn
 	var e error

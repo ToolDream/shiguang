@@ -13,10 +13,28 @@
 
 typedef struct { unsigned count; HANDLE handles[128]; } Pins;
 
-static int full_path(const wchar_t *input, wchar_t path[CAP]) {
-    DWORD n = GetFullPathNameW(input, CAP, path, NULL);
-    return n >= 3 && n < CAP && path[1] == L':' && path[2] == L'\\' &&
-        ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'));
+static const wchar_t extended[] = L"\\\\?\\";
+
+static int dos_drive(const wchar_t *path) {
+    return ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
+           path[1] == L':' && path[2] == L'\\';
+}
+
+int sg_update_full_path(const wchar_t *input, wchar_t *path, DWORD capacity) {
+    if (capacity < 8) return 0;
+    int prefixed = wcsncmp(input, extended, 4) == 0;
+    if (prefixed) input += 4;
+    if (!dos_drive(input)) return 0;
+    DWORD n = GetFullPathNameW(input, capacity - 4, path + 4, NULL);
+    if (n < 3 || n >= capacity - 4 || !dos_drive(path + 4) ||
+        (prefixed && wcscmp(input, path + 4) != 0)) return 0;
+    // Extended paths disable DOS trimming. Refuse names that could resolve differently.
+    for (const wchar_t *p = path + 7; *p; ++p) {
+        if (wcschr(L":*?\"<>|/", *p) ||
+            ((*p == L'.' || *p == L' ') && (!p[1] || p[1] == L'\\'))) return 0;
+    }
+    memcpy(path, extended, 4 * sizeof *path);
+    return 1;
 }
 
 static int metadata(HANDLE h, BY_HANDLE_FILE_INFORMATION *info, int directory) {
@@ -32,8 +50,7 @@ static int metadata(HANDLE h, BY_HANDLE_FILE_INFORMATION *info, int directory) {
 static int is_dos_path(HANDLE h, const wchar_t *wanted) {
     wchar_t resolved[CAP + 4];
     DWORD n = GetFinalPathNameByHandleW(h, resolved, CAP + 4, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    return n >= 7 && n < CAP + 4 && wcsncmp(resolved, L"\\\\?\\", 4) == 0 &&
-           _wcsicmp(resolved + 4, wanted) == 0;
+    return n >= 7 && n < CAP + 4 && _wcsicmp(resolved, wanted) == 0;
 }
 
 void sg_update_unpin(void *p) {
@@ -45,12 +62,12 @@ void sg_update_unpin(void *p) {
 
 void *sg_update_pin(const wchar_t *input) {
     wchar_t path[CAP];
-    if (!full_path(input, path)) return NULL;
+    if (!sg_update_full_path(input, path, CAP)) return NULL;
     Pins *pins = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *pins);
     if (!pins) return NULL;
-    for (wchar_t *end = path + 3;; ++end) {
-        if (*end && *end != L'\\' && end != path + 3) continue;
-        if (end == path + 3 && !*end && pins->count) break;
+    for (wchar_t *end = path + 7;; ++end) {
+        if (*end && *end != L'\\' && end != path + 7) continue;
+        if (end == path + 7 && !*end && pins->count) break;
         wchar_t save = *end;
         *end = 0;
         // Attribute-only handles still let NTFS detach a pinned name.
@@ -73,6 +90,40 @@ void *sg_update_pin(const wchar_t *input) {
 static int same_file(const BY_HANDLE_FILE_INFORMATION *a, const BY_HANDLE_FILE_INFORMATION *b) {
     return a->dwVolumeSerialNumber == b->dwVolumeSerialNumber &&
         a->nFileIndexLow == b->nFileIndexLow && a->nFileIndexHigh == b->nFileIndexHigh;
+}
+
+int sg_update_relaunch_dos(void) {
+    wchar_t path[MAX_PATH + 4], canonical[MAX_PATH + 4];
+    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH + 4);
+    // Only the prefix puts this launch over MAX_PATH. The DOS child cannot re-enter here.
+    if (n < MAX_PATH || n >= MAX_PATH + 4 || wcsncmp(path, extended, 4) ||
+        !sg_update_full_path(path, canonical, MAX_PATH + 4)) return 0;
+    wchar_t *leaf = wcsrchr(canonical, L'\\');
+    if (_wcsicmp(leaf + 1, L"shiguang.exe")) return 0;
+    *leaf = 0;
+    Pins *pins = sg_update_pin(canonical);
+    *leaf = L'\\';
+    if (!pins) return 0;
+
+    HANDLE exe = CreateFileW(canonical + 4, GENERIC_READ, FILE_SHARE_READ, NULL,
+                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    BY_HANDLE_FILE_INFORMATION info;
+    int started = 0;
+    if (metadata(exe, &info, 0) && info.nNumberOfLinks == 1 && is_dos_path(exe, canonical)) {
+        wchar_t command[MAX_PATH + 2];
+        STARTUPINFOW startup = {.cb = sizeof startup};
+        PROCESS_INFORMATION child;
+        if (swprintf(command, MAX_PATH + 2, L"\"%ls\"", canonical + 4) > 0 &&
+            CreateProcessW(canonical + 4, command, NULL, NULL, FALSE, 0, NULL, NULL,
+                           &startup, &child)) {
+            CloseHandle(child.hThread);
+            CloseHandle(child.hProcess);
+            started = 1;
+        }
+    }
+    if (exe != INVALID_HANDLE_VALUE) CloseHandle(exe);
+    sg_update_unpin(pins);
+    return started;
 }
 
 int sg_update_directory_id(const wchar_t *dir, wchar_t *out, size_t capacity) {
@@ -168,7 +219,7 @@ uintptr_t sg_update_hold_verified(const wchar_t *file, const unsigned char *hash
 
 static int rename_handle(HANDLE h, const wchar_t *destination) {
     wchar_t full[CAP];
-    if (!full_path(destination, full)) return 0;
+    if (!sg_update_full_path(destination, full, CAP)) return 0;
     DWORD n = (DWORD)(wcslen(full) * sizeof *full);
     DWORD size = (DWORD)offsetof(FILE_RENAME_INFO, FileName) + n + sizeof *full;
     FILE_RENAME_INFO *op = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);

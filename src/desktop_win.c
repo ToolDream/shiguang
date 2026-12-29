@@ -22,7 +22,7 @@
 #define OWNER_CLASS L"Shiguang.Controller"
 #define CAPTURE_CLASS L"Shiguang.FrozenMonitor"
 enum { TRAY_MSG = WM_APP + 1, COMMAND_MSG, PREVIEW_WAKE, HOTKEY_A = 1, HOTKEY_B = 2, HOTKEY_CANCEL = 3 };
-enum { CMD_CAPTURE = 1, CMD_COPY, CMD_SAVE, CMD_SETTINGS, CMD_EXIT, CMD_UPDATE, CMD_SHARE };
+enum { CMD_CAPTURE = 1, CMD_COPY, CMD_SAVE, CMD_SETTINGS, CMD_EXIT, CMD_UPDATE, CMD_SHARE, CMD_ASK_EXIT };
 enum { UPDATE_TIMER = 1, SHARE_RETRY_TIMER, TRAY_CAPTURE_TIMER };
 enum { TRAY_SELECTION_FADE_MS = 300 };
 enum Phase { IDLE, WAITING_FOR_MENU, PREPARING, SELECTING, EDITING, OUTPUT, DRAINING };
@@ -159,10 +159,21 @@ static void invalidate_theme_windows(void) {
         if (surfaces[i].window) InvalidateRect(surfaces[i].window, NULL, FALSE);
 }
 
+static HICON app_icon_at_size(int side) {
+    // LoadImageW can fail when the module path has an extended-length prefix.
+    HRSRC group = FindResourceW(instance, MAKEINTRESOURCEW(IDI_SHIGUANG), RT_GROUP_ICON);
+    PBYTE icons = group ? LockResource(LoadResource(instance, group)) : NULL;
+    if (!icons) return NULL;
+    int id = LookupIconIdFromDirectoryEx(icons, TRUE, side, side, LR_DEFAULTCOLOR);
+    HRSRC icon = id ? FindResourceW(instance, MAKEINTRESOURCEW(id), RT_ICON) : NULL;
+    PBYTE bytes = icon ? LockResource(LoadResource(instance, icon)) : NULL;
+    if (!bytes) return NULL;
+    return CreateIconFromResourceEx(bytes, SizeofResource(instance, icon), TRUE,
+                                    0x00030000, side, side, LR_DEFAULTCOLOR);
+}
+
 static HICON load_app_icon(int metric) {
-    const int side = GetSystemMetrics(metric);
-    return (HICON)LoadImageW(instance, MAKEINTRESOURCEW(IDI_SHIGUANG), IMAGE_ICON,
-                            side, side, LR_DEFAULTCOLOR);
+    return app_icon_at_size(GetSystemMetrics(metric));
 }
 
 static BOOL refresh_settings_palette(void);
@@ -1422,40 +1433,38 @@ static void start_capture(void) {
 enum SettingsFace {
     SETTINGS_SECONDARY_BTN = 1, SETTINGS_ACCENT_BTN, SETTINGS_SELECT_TRIGGER,
     SETTINGS_MIN, SETTINGS_CLOSE, SETTINGS_NAV_ACTIVE, SETTINGS_NAV_IDLE, SETTINGS_SWITCH,
-    SETTINGS_TITLE, SETTINGS_BRAND, SETTINGS_PAGE_TITLE, SETTINGS_LABEL,
+    SETTINGS_LINK, SETTINGS_DEVICES_BTN, SETTINGS_FEED_BTN, SETTINGS_DOWNLOAD_BTN, SETTINGS_QUIT, SETTINGS_TITLE, SETTINGS_PAGE_TITLE, SETTINGS_LABEL,
     SETTINGS_STATUS_BOLD, SETTINGS_STATUS_READY,
     SETTINGS_MUTED, SETTINGS_MUTED_RIGHT, SETTINGS_PLUS, SETTINGS_TRAY, SETTINGS_INFO_NOTE,
-    SETTINGS_FEEDBACK, SETTINGS_KEYCAP, SETTINGS_DIVIDER, SETTINGS_SIDEBAR, SETTINGS_CARD_BOX,
-    SETTINGS_BANNER_BOX, SETTINGS_WRAPPER, SETTINGS_FILE_TILE
+    SETTINGS_FEEDBACK, SETTINGS_KEYCAP, SETTINGS_DIVIDER, SETTINGS_SIDEBAR,
+    SETTINGS_WRAPPER, SETTINGS_FILE_TILE, SETTINGS_DEVICES_ART, SETTINGS_CENTER,
+    SETTINGS_EMPTY_TITLE, SETTINGS_WRAPPED, SETTINGS_TRANSFER_STATUS
 };
-enum SettingsBg { BG_SURFACE = 1, BG_SIDEBAR = 2, BG_CARD = 3, BG_BANNER = 4 };
 // Ordinals from Leaf UiRole (+1 stored in Leaf.Ui.Role window property).
 enum LeafUiRoleProp {
-    LEAF_ROLE_CARD = 3,
     LEAF_ROLE_BADGE = 17,
     LEAF_ROLE_SEPARATOR = 18,
     LEAF_ROLE_KBD = 25,
     LEAF_ROLE_SELECT_TRIGGER = 47
 };
-static HWND settings_title, settings_brand;
+static HWND settings_title;
 static SettingsPalette settings_colors;
 static BOOL settings_colors_ready;
 static BOOL settings_is_dark;  // Windows apps light/dark setting read with the palette.
 static const WCHAR settings_face_key[] = L"Shiguang.SettingsFace";
 static const WCHAR settings_hover_key[] = L"Shiguang.SettingsHover";
-static const WCHAR settings_bg_key[] = L"Shiguang.SettingsBg";
 static const WCHAR leaf_ui_role_key[] = L"Leaf.Ui.Role";
+static const WCHAR leaf_ui_variant_key[] = L"Leaf.Ui.Variant";
+enum { LEAF_VARIANT_LINK = 5 };
+static WCHAR feed_focus_label[768];
+static BOOL settings_showed_detail;
 
 static SettingsPalette settings_palette(BOOL dark, BOOL high_contrast) {
     if (high_contrast) return (SettingsPalette){
         .surface = GetSysColor(COLOR_WINDOW),
-        .sidebar = GetSysColor(COLOR_WINDOW),
-        .card = GetSysColor(COLOR_WINDOW),
         .card_edge = GetSysColor(COLOR_WINDOWTEXT),
         .divider = GetSysColor(COLOR_WINDOWTEXT),
         .keycap = GetSysColor(COLOR_WINDOW),
-        .banner = GetSysColor(COLOR_WINDOW),
-        .banner_edge = GetSysColor(COLOR_HIGHLIGHT),
         .ink = GetSysColor(COLOR_WINDOWTEXT),
         .muted = GetSysColor(COLOR_GRAYTEXT),
         .edge = GetSysColor(COLOR_WINDOWTEXT),
@@ -1527,8 +1536,7 @@ static void ensure_settings_fonts(int dpi) {
     settings_fonts.dpi = dpi;
     int cap_side = MulDiv(20, dpi, 96);
     if (instance && cap_side > 0)
-        settings_fonts.caption_icon = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(IDI_SHIGUANG),
-            IMAGE_ICON, cap_side, cap_side, LR_DEFAULTCOLOR);
+        settings_fonts.caption_icon = app_icon_at_size(cap_side);
     settings_fonts.brand = make_ui_font(14, dpi, FW_SEMIBOLD);
     settings_fonts.page_title = make_ui_font(21, dpi, FW_BOLD);
     settings_fonts.status_bold = make_ui_font(14, dpi, FW_SEMIBOLD);
@@ -1542,36 +1550,28 @@ static uintptr_t leaf_ui_role(HWND w) {
     return (uintptr_t)GetPropW(w, leaf_ui_role_key);
 }
 
-static COLORREF bg_color_for(uintptr_t kind, const SettingsPalette *c) {
-    switch (kind) {
-    case BG_SIDEBAR: return c->sidebar;
-    case BG_CARD: return c->card;
-    case BG_BANNER: return c->banner;
-    default: return c->surface;
-    }
-}
-
-static uintptr_t settings_parent_bg_kind(HWND w) {
-    for (HWND cur = GetParent(w); cur && cur != settings; cur = GetParent(cur)) {
-        uintptr_t kind = (uintptr_t)GetPropW(cur, settings_bg_key);
-        if (kind) return kind;
-    }
-    return BG_SURFACE;
-}
-
-static COLORREF settings_parent_bg(HWND w, const SettingsPalette *c) {
-    return bg_color_for(settings_parent_bg_kind(w), c);
+static BOOL settings_is_file_link(HWND w) {
+    return (uintptr_t)GetPropW(w, leaf_ui_variant_key) == LEAF_VARIANT_LINK;
 }
 
 static BOOL settings_is_button_face(DWORD_PTR face) {
-    return face >= SETTINGS_SECONDARY_BTN && face <= SETTINGS_SWITCH;
+    return face >= SETTINGS_SECONDARY_BTN && face <= SETTINGS_QUIT;
 }
 
 static BOOL settings_is_container_face(DWORD_PTR face) {
     return face >= SETTINGS_SIDEBAR && face <= SETTINGS_WRAPPER;
 }
 
-typedef struct { WCHAR label[80]; HBITMAP image; } ReceiptTile;
+typedef struct { WCHAR label[80]; HBITMAP image; BOOL attempted; } ReceiptTile;
+typedef struct {
+    HWND tile, owner;
+    WCHAR label[80];
+    char receipt[65];
+    HBITMAP image;
+    LONG ready;
+} ReceiptPreview;
+static ReceiptPreview *receipt_preview;
+enum { RECEIPT_PREVIEW_READY = WM_APP + 33 };
 
 static void free_tile(HWND w) {
     ReceiptTile *tile = RemovePropW(w, L"Shiguang.ReceiptTile");
@@ -1581,42 +1581,146 @@ static void free_tile(HWND w) {
     }
 }
 
-static void paint_tile(HWND w, HDC dc, RECT rect, const SettingsPalette *colors) {
+static void finish_receipt_preview(void) {
+    ReceiptPreview *job = receipt_preview;
+    if (!job || !InterlockedCompareExchange(&job->ready, 0, 0)) return;
+    receipt_preview = NULL;
+    ReceiptTile *tile = GetPropW(job->tile, L"Shiguang.ReceiptTile");
+    if (tile && !wcscmp(tile->label, job->label)) {
+        tile->image = job->image;
+    } else if (job->image) {
+        DeleteObject(job->image);
+    }
+    free(job);
+}
+
+static VOID CALLBACK decode_receipt(PTP_CALLBACK_INSTANCE callback, PVOID context) {
+    (void)callback;
+    ReceiptPreview *job = context;
+    HWND owner_window = job->owner;
+    if (SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) {
+        job->image = inbox_thumbnail(job->receipt);
+        CoUninitialize();
+    }
+    InterlockedExchange(&job->ready, 1);
+    PostMessageW(owner_window, RECEIPT_PREVIEW_READY, 0, 0);
+}
+
+static void queue_receipt(HWND w, ReceiptTile *tile, const WCHAR *suffix) {
+    if (receipt_preview || tile->attempted) return;
+    ReceiptPreview *job = calloc(1, sizeof *job);
+    if (!job) return;
+    job->tile = w;
+    job->owner = settings;
+    wcscpy(job->label, tile->label);
+    for (int i = 0; i < 64; ++i) job->receipt[i] = (char)suffix[i];
+    receipt_preview = job;
+    tile->attempted = TRUE;
+    if (!TrySubmitThreadpoolCallback(decode_receipt, job, NULL)) {
+        receipt_preview = NULL;
+        free(job);
+    }
+}
+
+static void file_tile_icon(HDC dc, RECT r, int dpi, const WCHAR *kind, const SettingsPalette *c) {
+    int side = MulDiv(34, dpi, 96);
+    if (side > r.right || side > r.bottom) return;
+    COLORREF fill = RGB(220, 227, 222), edge = RGB(142, 160, 149), ink = RGB(61, 88, 75);
+    if (!wcscmp(kind, L"ZIP") || !wcscmp(kind, L"ARC")) {
+        fill = RGB(255, 219, 146); edge = RGB(218, 151, 52); ink = RGB(132, 78, 15);
+    } else if (!wcscmp(kind, L"PDF") || !wcscmp(kind, L"PPT")) {
+        fill = RGB(255, 222, 213); edge = RGB(224, 141, 125); ink = RGB(160, 56, 41);
+    } else if (!wcscmp(kind, L"DOC")) {
+        fill = RGB(208, 228, 248); edge = RGB(128, 175, 220); ink = RGB(32, 96, 154);
+    } else if (!wcscmp(kind, L"IMG") || !wcscmp(kind, L"XLS")) {
+        fill = RGB(211, 236, 219); edge = RGB(135, 181, 150); ink = RGB(38, 111, 76);
+    } else if (!wcscmp(kind, L"MOV") || !wcscmp(kind, L"AUD")) {
+        fill = RGB(233, 222, 250); edge = RGB(173, 152, 213); ink = RGB(92, 63, 151);
+    }
+    if (c->high_contrast) { fill = c->surface; edge = ink = c->ink; }
+    UiSsaaSurface surface;
+    if (!ui_ssaa_begin(&surface, dc, side, side, c->surface)) return;
+    HDC out = surface.dc;
+    int h = side * 4, l = h / 10, x = h - l, fold = h * 3 / 10;
+    SelectObject(out, GetStockObject(DC_BRUSH));
+    SelectObject(out, GetStockObject(DC_PEN));
+    SetDCBrushColor(out, fill);
+    SetDCPenColor(out, edge);
+    POINT page[] = {{l,4},{x-fold,4},{x,fold},{x,h-8},{x-6,h-3},{l+6,h-3},{l,h-8}};
+    Polygon(out, page, ARRAYSIZE(page));
+    SetDCBrushColor(out, edge);
+    POINT flap[] = {{x-fold,4},{x,fold},{x-fold,fold}};
+    Polygon(out, flap, ARRAYSIZE(flap));
+    SetDCBrushColor(out, ink);
+    SetDCPenColor(out, ink);
+    if (!wcscmp(kind, L"ZIP") || !wcscmp(kind, L"ARC")) {
+        for (int i = 0; i < 5; ++i) {
+            int left = l + h / 5 + (i % 2) * h / 17;
+            int top = h / 14 + i * h / 14;
+            Rectangle(out, left, top, left + h / 13, top + h / 18);
+        }
+        RoundRect(out, l+h/5, h*3/8, l+h/3, h*3/5, h/16, h/16);
+    } else if (!wcscmp(kind, L"MOV")) {
+        POINT play[] = {{h*2/5,h/5},{h*2/5,h*3/5},{h*2/3,h*2/5}};
+        Polygon(out, play, ARRAYSIZE(play));
+    } else if (!wcscmp(kind, L"IMG")) {
+        Ellipse(out, h*3/10, h/5, h*2/5, h*3/10);
+        POINT peaks[] = {{h/4,h*3/5},{h*2/5,h*2/5},{h/2,h/2},{h*3/5,h*7/20},{h*3/4,h*3/5}};
+        Polygon(out, peaks, ARRAYSIZE(peaks));
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            int top = h / 5 + i * h / 8;
+            int right = i == 2 ? h * 3 / 4 : h * (9 + i) / 20;
+            RoundRect(out, h/4, top, right, top+h/20, h/20, h/20);
+        }
+    }
+    int ox = (r.right - side) / 2, oy = (r.bottom - side) / 2;
+    ui_ssaa_present(&surface, dc, ox, oy);
+    RECT label_rect = {ox, oy + side * 3 / 5, ox + side, oy + side - 2};
+    SelectObject(dc, settings_fonts.badge);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, ink);
+    DrawTextW(dc, kind, -1, &label_rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+static void paint_tile(HWND w, HDC dc, RECT rect, const SettingsPalette *colors, int dpi) {
     WCHAR label[80] = {0};
     GetWindowTextW(w, label, ARRAYSIZE(label));
+    SetDCBrushColor(dc, colors->surface);
+    FillRect(dc, &rect, GetStockObject(DC_BRUSH));
     ReceiptTile *tile = GetPropW(w, L"Shiguang.ReceiptTile");
     if (tile && wcscmp(tile->label, label)) { free_tile(w); tile = NULL; }
     const WCHAR *prefix = L"收件图片:";
     const WCHAR *suffix = wcsncmp(label, prefix, wcslen(prefix)) ? NULL : label + wcslen(prefix);
-    if (suffix && !tile && wcslen(suffix)==64 && wcsspn(suffix,L"0123456789abcdef")==64 && RectVisible(dc,&rect)) {
-        tile = calloc(1, sizeof *tile);
-        if (tile && SetPropW(w, L"Shiguang.ReceiptTile", tile)) {
-            char id[65] = {0}; for (int i=0;i<64;i++) id[i]=(char)suffix[i];
-            wcscpy(tile->label,label);
-            tile->image=inbox_thumbnail(id);
-        } else { free(tile); tile=NULL; }
+    if (suffix && !colors->high_contrast && settings && IsWindowVisible(w) && RectVisible(dc, &rect) &&
+        wcslen(suffix) == 64 && wcsspn(suffix, L"0123456789abcdef") == 64) {
+        if (!tile) {
+            tile = calloc(1, sizeof *tile);
+            if (tile && SetPropW(w, L"Shiguang.ReceiptTile", tile)) wcscpy(tile->label, label);
+            else { free(tile); tile = NULL; }
+        }
+        if (tile) queue_receipt(w, tile, suffix);
     }
-    SetDCBrushColor(dc, colors->hover);
-    FillRect(dc, &rect, GetStockObject(DC_BRUSH));
-    if (tile && tile->image) {
+    if (tile && tile->image && !colors->high_contrast) {
         BITMAP bitmap;
         HDC mem = CreateCompatibleDC(dc);
-        if (mem && GetObjectW(tile->image,sizeof bitmap,&bitmap)) {
-            HGDIOBJ old=SelectObject(mem,tile->image);
-            int width=rect.right, height=MulDiv(width,bitmap.bmHeight,bitmap.bmWidth);
-            if (height>rect.bottom) { height=rect.bottom; width=MulDiv(height,bitmap.bmWidth,bitmap.bmHeight); }
+        if (mem && GetObjectW(tile->image, sizeof bitmap, &bitmap)) {
+            HGDIOBJ old = SelectObject(mem, tile->image);
+            int side = min(rect.right, rect.bottom);
+            int src = min(bitmap.bmWidth, bitmap.bmHeight);
+            HRGN clip = CreateRoundRectRgn(0, 0, side+1, side+1, side/3, side/3);
+            if (clip) ExtSelectClipRgn(dc, clip, RGN_AND);
             SetStretchBltMode(dc, HALFTONE);
-            StretchBlt(dc,(rect.right-width)/2,(rect.bottom-height)/2,width,height,mem,0,0,
-                       bitmap.bmWidth,bitmap.bmHeight,SRCCOPY);
-            SelectObject(mem,old);
+            StretchBlt(dc, 0, 0, side, side, mem, (bitmap.bmWidth-src)/2, (bitmap.bmHeight-src)/2,
+                       src, src, SRCCOPY);
+            if (clip) DeleteObject(clip);
+            SelectObject(mem, old);
             DeleteDC(mem);
             return;
         }
         if (mem) DeleteDC(mem);
     }
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, colors->ink);
-    DrawTextW(dc,suffix ? L"图片" : label,-1,&rect,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+    file_tile_icon(dc, rect, dpi, suffix ? L"IMG" : label, colors);
 }
 
 // The HWND keeps its layout and click size; the painted control face is tighter so a
@@ -1627,6 +1731,117 @@ static RECT settings_control_face(RECT r, int dpi, int dip) {
     if (want <= 0 || want >= height) return r;
     int inset = (height - want) / 2;
     return (RECT){r.left, r.top + inset, r.right, r.bottom - inset};
+}
+
+enum TransferGlyph { TRANSFER_DEVICES_GLYPH, TRANSFER_DOWNLOAD_GLYPH, TRANSFER_NEXT_GLYPH };
+
+static void transfer_glyph(HDC dc, RECT r, int dpi, enum TransferGlyph kind,
+                           COLORREF bg, COLORREF ink) {
+    int side = MulDiv(17, dpi, 96);
+    UiSsaaSurface icon;
+    if (side > r.right - r.left || side > r.bottom - r.top ||
+        !ui_ssaa_begin(&icon, dc, side, side, bg)) return;
+    HDC out = icon.dc;
+    int u = side * 4;
+    LOGBRUSH brush = {BS_SOLID, ink, 0};
+    HPEN pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
+                           MulDiv(6, dpi, 96), &brush, 0, NULL);
+    HGDIOBJ prior = pen ? SelectObject(out, pen) : NULL;
+    SelectObject(out, GetStockObject(NULL_BRUSH));
+    if (kind == TRANSFER_DEVICES_GLYPH) {
+        RoundRect(out, u/16, u/8, u*4/5, u*3/4, u/6, u/6);
+        MoveToEx(out, u*2/5, u*3/4, NULL); LineTo(out, u*2/5, u*9/10);
+        MoveToEx(out, u/4, u*9/10, NULL); LineTo(out, u/2, u*9/10);
+        SelectObject(out, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(out, bg);
+        RoundRect(out, u*3/5, u*3/8, u*15/16, u*15/16, u/7, u/7);
+        MoveToEx(out, u*3/4, u*4/5, NULL); LineTo(out, u*4/5, u*4/5);
+    } else if (kind == TRANSFER_DOWNLOAD_GLYPH) {
+        MoveToEx(out, u/2, u/8, NULL); LineTo(out, u/2, u*5/8);
+        MoveToEx(out, u*3/10, u*9/20, NULL); LineTo(out, u/2, u*5/8);
+        LineTo(out, u*7/10, u*9/20);
+        MoveToEx(out, u/6, u*5/8, NULL); LineTo(out, u/6, u*7/8);
+        LineTo(out, u*5/6, u*7/8); LineTo(out, u*5/6, u*5/8);
+    } else {
+        MoveToEx(out, u*2/5, u*3/10, NULL); LineTo(out, u*3/5, u/2);
+        LineTo(out, u*2/5, u*7/10);
+    }
+    if (prior) SelectObject(out, prior);
+    if (pen) DeleteObject(pen);
+    ui_ssaa_present(&icon, dc, (r.left + r.right - side) / 2, (r.top + r.bottom - side) / 2);
+}
+
+static void draw_feed_name(HDC dc, const WCHAR *name, RECT name_rect) {
+    const UINT flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    SIZE size;
+    const WCHAR *ext = wcsrchr(name, L'.');
+    if (ext && ext > name && GetTextExtentPoint32W(dc, name, (int)wcslen(name), &size) &&
+        size.cx > name_rect.right - name_rect.left &&
+        GetTextExtentPoint32W(dc, ext, (int)wcslen(ext), &size) &&
+        size.cx < (name_rect.right - name_rect.left) / 2) {
+        RECT suffix = name_rect;
+        name_rect.right -= size.cx;
+        suffix.left = name_rect.right;
+        DrawTextW(dc, name, (int)(ext - name), &name_rect, flags | DT_END_ELLIPSIS);
+        DrawTextW(dc, ext, -1, &suffix, flags);
+    } else {
+        DrawTextW(dc, name, -1, &name_rect, flags | DT_END_ELLIPSIS);
+    }
+}
+
+static void paint_feed_button(HWND w, HDC dc, RECT r, int dpi, const SettingsPalette *c,
+                              BOOL hot, BOOL pressed) {
+    WCHAR label[768];
+    GetWindowTextW(w, label, ARRAYSIZE(label));
+    WCHAR *device = wcschr(label, L'\t');
+    if (!device) return;
+    *device++ = 0;
+    WCHAR *status = wcschr(device, L'\t');
+    if (!status) return;
+    *status++ = 0;
+    BOOL quick = !wcscmp(status, L"已接收");
+    BOOL highlight = hot || pressed;
+    COLORREF fill = !highlight ? c->surface : c->high_contrast ? c->active : pressed ? c->pressed : c->hover;
+    COLORREF ink = highlight && c->high_contrast ? c->active_ink : c->ink;
+    if (highlight) ui_aa_round_rect(dc, r, MulDiv(7, dpi, 96), c->surface, fill, fill, FALSE);
+    COLORREF muted = c->high_contrast ? ink : c->muted;
+    int inset = MulDiv(6, dpi, 96);
+    int end = r.right - (quick ? 0 : MulDiv(40, dpi, 96));
+    int meta = max(MulDiv(112, dpi, 96), end - MulDiv(180, dpi, 96));
+    int percent = -1;
+    if (!wcsncmp(status, L"发送中 ", 4) && swscanf(status + 4, L"%d", &percent) != 1)
+        percent = -1;
+    RECT name_rect = {inset / 2, 0, meta - inset, r.bottom};
+    SetBkMode(dc, TRANSPARENT);
+    SelectObject(dc, settings_fonts.label);
+    SetTextColor(dc, ink);
+    draw_feed_name(dc, label, name_rect);
+
+    const UINT flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    SIZE extent = {0};
+    SelectObject(dc, settings_fonts.muted);
+    GetTextExtentPoint32W(dc, status, (int)wcslen(status), &extent);
+    RECT state_rect = {meta, r.top, end, r.bottom};
+    RECT dev_rect = {meta, r.top, end - extent.cx - inset, r.bottom};
+    SetTextColor(dc, muted);
+    if (dev_rect.right > dev_rect.left) DrawTextW(dc, device, -1, &dev_rect, flags | DT_END_ELLIPSIS);
+    COLORREF signal = c->high_contrast ? ink : c->accent;
+    SetTextColor(dc, percent >= 0 ? signal : muted);
+    DrawTextW(dc, status, -1, &state_rect, flags | DT_RIGHT | DT_END_ELLIPSIS);
+    if (percent >= 0 && percent <= 100 && end > meta) {
+        int top = r.bottom / 2 + MulDiv(13, dpi, 96);
+        int height = MulDiv(3, dpi, 96);
+        RECT track = {meta, top, end, top + height};
+        COLORREF base = c->high_contrast ? ink : c->edge;
+        ui_aa_round_rect(dc, track, height/2, fill, base, base, FALSE);
+        track.right = meta + MulDiv(end - meta, percent, 100);
+        if (track.right > meta)
+            ui_aa_round_rect(dc, track, height/2, base, c->high_contrast ? fill : signal, signal, c->high_contrast);
+    }
+    if (!quick) {
+        RECT arrow = {r.right - MulDiv(24, dpi, 96), 0, r.right, r.bottom};
+        transfer_glyph(dc, arrow, dpi, TRANSFER_NEXT_GLYPH, fill, muted);
+    }
 }
 
 static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
@@ -1641,37 +1856,20 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
     if (!dpi) dpi = 96;
     ensure_settings_fonts(dpi);
 
-    if (id == SETTINGS_FILE_TILE) { paint_tile(w,dc,r,c); RestoreDC(dc,saved); return TRUE; }
-    if (id == SETTINGS_SIDEBAR) {
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SetDCBrushColor(dc, c->sidebar);
+    if (id == SETTINGS_FILE_TILE) { paint_tile(w,dc,r,c,dpi); RestoreDC(dc,saved); return TRUE; }
+    if (id == SETTINGS_SIDEBAR || id == SETTINGS_WRAPPER) {
+        SetDCBrushColor(dc, c->surface);
         FillRect(dc, &r, GetStockObject(DC_BRUSH));
-        RECT border = {r.right - 1, r.top, r.right, r.bottom};
-        SetDCBrushColor(dc, hc ? c->edge : c->card_edge);
-        FillRect(dc, &border, GetStockObject(DC_BRUSH));
-        RestoreDC(dc, saved);
-        return TRUE;
-    }
-    if (id == SETTINGS_CARD_BOX || id == SETTINGS_BANNER_BOX) {
-        BOOL banner = id == SETTINGS_BANNER_BOX;
-        COLORREF fill = banner ? c->banner : c->card;
-        COLORREF border = banner ? c->banner_edge : c->card_edge;
-        ui_aa_round_rect(dc, r, MulDiv(10, dpi, 96), c->surface, fill, border, TRUE);
-        RestoreDC(dc, saved);
-        return TRUE;
-    }
-    if (id == SETTINGS_WRAPPER) {
-        uintptr_t own_bg = (uintptr_t)GetPropW(w, settings_bg_key);
-        COLORREF bg = own_bg ? bg_color_for(own_bg, c) : settings_parent_bg(w, c);
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SetDCBrushColor(dc, bg);
-        FillRect(dc, &r, GetStockObject(DC_BRUSH));
+        if (id == SETTINGS_SIDEBAR) {
+            RECT edge = {r.right - 1, r.top, r.right, r.bottom};
+            SetDCBrushColor(dc, c->card_edge);
+            FillRect(dc, &edge, GetStockObject(DC_BRUSH));
+        }
         RestoreDC(dc, saved);
         return TRUE;
     }
 
-    uintptr_t parent_bg_kind = settings_parent_bg_kind(w);
-    COLORREF bg = bg_color_for(parent_bg_kind, c);
+    COLORREF bg = c->surface;
     POINT p;
     BOOL hot = GetCursorPos(&p) && WindowFromPoint(p) == w;
     BOOL pressed = settings_is_button_face(id) &&
@@ -1688,14 +1886,16 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
     }
 
     if (id == SETTINGS_DIVIDER) {
-        COLORREF line = hc ? c->edge : (parent_bg_kind == BG_SURFACE ? c->card_edge : c->divider);
+        COLORREF line = hc ? c->edge : c->divider;
         SetDCBrushColor(dc, line);
         FillRect(dc, &r, GetStockObject(DC_BRUSH));
         RestoreDC(dc, saved);
         return TRUE;
     }
 
-    if (id == SETTINGS_MIN || id == SETTINGS_CLOSE) {
+    if (id == SETTINGS_DEVICES_ART) {
+        ui_aa_transfer_empty(dc, r, bg, hc ? c->ink : c->accent, hc ? bg : c->active, dpi);
+    } else if (id == SETTINGS_MIN || id == SETTINGS_CLOSE) {
         COLORREF btn_bg = bg;
         int pad_x = MulDiv(4, dpi, 96), pad_y = MulDiv(5, dpi, 96);
         RECT pill = {r.left + pad_x, r.top + pad_y, r.right - pad_x, r.bottom - pad_y};
@@ -1726,7 +1926,44 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         ui_aa_caption_glyph(dc, glyph, id == SETTINGS_CLOSE, btn_bg, ink, dpi);
     } else if (id == SETTINGS_SWITCH) {
         BOOL on = SendMessageW(w, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        ui_aa_switch(dc, r, bg, on, disabled, c, dpi);
+        SettingsPalette track = *c;
+        if (!hc && !disabled && (hot || pressed))
+            track.accent = c->accent_pressed;
+        WCHAR caption[8] = {0};
+        GetWindowTextW(w, caption, ARRAYSIZE(caption));
+        BOOL compact = !wcscmp(caption, L"共享");
+        ui_aa_switch(dc, r, bg, on, disabled, hot || pressed, &track, dpi, compact);
+        if (compact) {
+            RECT label = r;
+            label.right -= MulDiv(34, dpi, 96);
+            SelectObject(dc, settings_fonts.label);
+            SetTextColor(dc, ink);
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, caption, -1, &label, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        }
+    } else if (id == SETTINGS_FEED_BTN) {
+        paint_feed_button(w, dc, r, dpi, c, hot, pressed);
+    } else if (id == SETTINGS_DEVICES_BTN || id == SETTINGS_DOWNLOAD_BTN) {
+        BOOL quick = id == SETTINGS_DOWNLOAD_BTN;
+        COLORREF fill = c->surface;
+        if (quick || hot || pressed) fill = c->high_contrast ? (hot || pressed ? c->active : bg)
+            : (pressed ? c->pressed : quick ? c->active : c->hover);
+        COLORREF mark = c->high_contrast ? (fill == c->active ? c->active_ink : ink) : c->accent;
+        RECT glyph = r;
+        if (quick) {
+            glyph = settings_control_face(r, dpi, 30);
+            ui_aa_round_rect(dc, glyph, MulDiv(15, dpi, 96), bg, fill, mark, c->high_contrast);
+        } else {
+            if (fill != bg) ui_aa_round_rect(dc, r, MulDiv(6, dpi, 96), bg, fill, fill, FALSE);
+            glyph.right = MulDiv(24, dpi, 96);
+            RECT title = r;
+            title.left = glyph.right + MulDiv(3, dpi, 96);
+            SelectObject(dc, settings_fonts.label);
+            SetTextColor(dc, c->high_contrast ? mark : ink);
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, L"我的设备", -1, &title, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        }
+        transfer_glyph(dc, glyph, dpi, quick ? TRANSFER_DOWNLOAD_GLYPH : TRANSFER_DEVICES_GLYPH, fill, mark);
     } else if (id == SETTINGS_SELECT_TRIGGER) {
         UiFace face;
         COLORREF border = c->edge;
@@ -1739,9 +1976,9 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
                 sys_hl ? c->active : (pressed ? c->pressed : (hot && !hc ? c->hover : c->surface)),
                 sys_hl ? c->active_ink : c->ink
             };
-            border = (!hc && (hot || pressed)) ? c->focus : c->card_edge;
+            border = (!hc && (hot || pressed)) ? c->focus : c->edge;
         }
-        RECT face_r = settings_control_face(r, dpi, 28);
+        RECT face_r = settings_control_face(r, dpi, 34);
         ui_aa_round_rect(dc, face_r, MulDiv(5, dpi, 96), bg, face.fill, border, TRUE);
         if (settings_fonts.body) SelectObject(dc, settings_fonts.body);
         SetBkMode(dc, TRANSPARENT);
@@ -1758,35 +1995,20 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
                    face_r.right - MulDiv(8, dpi, 96), (face_r.bottom + chev) / 2};
         COLORREF chev_ink = hc ? face.ink : c->muted;
         ui_aa_chevron_down(dc, cr, face.fill, chev_ink, dpi);
-    } else if (id == SETTINGS_NAV_ACTIVE || id == SETTINGS_NAV_IDLE) {
+    } else if (id == SETTINGS_NAV_ACTIVE || id == SETTINGS_NAV_IDLE || id == SETTINGS_QUIT) {
         BOOL active = id == SETTINGS_NAV_ACTIVE;
         COLORREF fill = active ? (pressed ? c->pressed : c->active)
-            : (hot && !hc ? c->hover : bg);
+            : (pressed ? c->pressed : hot && !hc ? c->hover : bg);
         if (hc && (active || hot || pressed)) {
             fill = c->active;
             ink = c->active_ink;
         } else {
             ink = active ? c->active_ink : (hot ? c->ink : c->muted);
         }
-        RECT nav_face = settings_control_face(r, dpi, 30);
+        RECT nav_face = r;
         if (fill != bg || (hc && active))
-            ui_aa_round_rect(dc, nav_face, MulDiv(6, dpi, 96), bg, fill,
+            ui_aa_round_rect(dc, nav_face, MulDiv(8, dpi, 96), bg, fill,
                              hc ? c->ink : fill, hc && active);
-        if (active) {
-            int bar_w = MulDiv(3, dpi, 96);
-            if (bar_w < 2) bar_w = 2;
-            int bar_h = MulDiv(14, dpi, 96);
-            int room = nav_face.bottom - nav_face.top - MulDiv(6, dpi, 96);
-            if (bar_h > room) bar_h = room;
-            if (bar_h > 4) {
-                // Keep 3 DIP clear of the focus ring on the band edge.
-                int bar_x = nav_face.left + MulDiv(3, dpi, 96);
-                RECT bar = {bar_x, (nav_face.top + nav_face.bottom - bar_h) / 2,
-                            bar_x + bar_w, (nav_face.top + nav_face.bottom + bar_h) / 2};
-                COLORREF bar_color = hc ? c->active_ink : c->accent;
-                ui_aa_round_rect(dc, bar, bar_w, fill, bar_color, bar_color, FALSE);
-            }
-        }
         wchar_t caption[128] = {0};
         GetWindowTextW(w, caption, ARRAYSIZE(caption));
         BOOL is_updates = !wcsncmp(caption, L"软件更新", 4);
@@ -1795,8 +2017,8 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         int icon_side = MulDiv(15, dpi, 96);
         int icon_x = MulDiv(13, dpi, 96);
         int icon_y = (nav_face.top + nav_face.bottom - icon_side) / 2;
-        ui_aa_nav_icon(dc, icon_x, icon_y, icon_side, is_transfer ? 2 : (is_updates ? 1 : 0),
-                       fill, ink, dpi);
+        ui_aa_nav_icon(dc, icon_x, icon_y, icon_side,
+                       id == SETTINGS_QUIT ? 3 : is_transfer ? 2 : is_updates ? 1 : 0, fill, ink, dpi);
         HFONT font = active ? settings_fonts.status_bold : settings_fonts.body;
         if (font) SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
@@ -1820,66 +2042,39 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         }
         const WCHAR *short_label = is_updates ? L"软件更新" : caption;
         DrawTextW(dc, short_label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    } else if (id == SETTINGS_BRAND) {
-        int side = MulDiv(26, dpi, 96);
-        int ix = MulDiv(4, dpi, 96), iy = (r.bottom - side) / 2;
-        HICON brand_icon = large_icon ? large_icon : small_icon;
-        if (brand_icon) DrawIconEx(dc, ix, iy, brand_icon, side, side, 0, NULL, DI_NORMAL);
-        int tx = ix + side + MulDiv(10, dpi, 96);
-        SetBkMode(dc, TRANSPARENT);
-        RECT top_r = {tx, MulDiv(2, dpi, 96), r.right, r.bottom / 2 + MulDiv(2, dpi, 96)};
-        if (settings_fonts.brand) SelectObject(dc, settings_fonts.brand);
-        SetTextColor(dc, c->ink);
-        DrawTextW(dc, L"拾光截图", -1, &top_r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        RECT sub_r = {tx, r.bottom / 2 + MulDiv(1, dpi, 96), r.right, r.bottom - MulDiv(2, dpi, 96)};
-        if (settings_fonts.muted) SelectObject(dc, settings_fonts.muted);
-        SetTextColor(dc, hc ? c->ink : c->muted);
-        DrawTextW(dc, L"设置", -1, &sub_r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     } else if (id == SETTINGS_TITLE) {
         int side = MulDiv(20, dpi, 96);
         int ix = MulDiv(16, dpi, 96), iy = (r.bottom - side) / 2;
         HICON cap_icon = settings_fonts.caption_icon ? settings_fonts.caption_icon
             : (large_icon ? large_icon : small_icon);
         if (cap_icon) DrawIconEx(dc, ix, iy, cap_icon, side, side, 0, NULL, DI_NORMAL);
-        int tx = ix + side + MulDiv(10, dpi, 96);
+        RECT tr = {ix + side + MulDiv(10, dpi, 96), r.top, r.right, r.bottom};
+        if (settings_fonts.brand) SelectObject(dc, settings_fonts.brand);
         SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, c->ink);
+        DrawTextW(dc, L"拾光截图", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    } else if (id == SETTINGS_LINK) {
+        COLORREF fill = bg;
+        ink = disabled ? c->muted : (hc ? c->ink : c->accent);
+        if (!disabled && (hot || pressed)) {
+            fill = hc ? c->active : (pressed ? c->pressed : c->hover);
+            if (hc) ink = c->active_ink;
+            ui_aa_round_rect(dc, r, MulDiv(7, dpi, 96), bg, fill, fill, FALSE);
+        }
         wchar_t caption[128] = {0};
-        int n = GetWindowTextW(w, caption, ARRAYSIZE(caption));
-        const WCHAR *sep = wcsstr(caption, L" · ");
-        if (!sep) sep = wcsstr(caption, L" / ");
-        if (sep && sep > caption) {
-            int left_len = (int)(sep - caption);
-            const WCHAR *right_text = sep + 3;
-            int right_len = (int)wcslen(right_text);
-            if (settings_fonts.brand) SelectObject(dc, settings_fonts.brand);
-            SetTextColor(dc, c->ink);
-            SIZE left_sz = {0};
-            GetTextExtentPoint32W(dc, caption, left_len, &left_sz);
-            RECT left_r = {tx, r.top, tx + left_sz.cx + MulDiv(2, dpi, 96), r.bottom};
-            if (left_r.right > r.right) left_r.right = r.right;
-            DrawTextW(dc, caption, left_len, &left_r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            int dot = MulDiv(3, dpi, 96);
-            if (dot < 3) dot = 3;
-            int dot_x = left_r.right + MulDiv(7, dpi, 96);
-            if (dot_x + dot < r.right) {
-                RECT dr = {dot_x, (r.bottom - dot) / 2, dot_x + dot, (r.bottom + dot) / 2};
-                COLORREF dot_color = hc ? c->ink : c->muted;
-                ui_aa_circle(dc, dr, bg, dot_color, dot_color, 0);
-                if (right_len > 0) {
-                    if (settings_fonts.body) SelectObject(dc, settings_fonts.body);
-                    SetTextColor(dc, hc ? c->ink : c->muted);
-                    RECT right_r = {dr.right + MulDiv(8, dpi, 96), r.top, r.right - MulDiv(8, dpi, 96), r.bottom};
-                    if (right_r.right > right_r.left)
-                        DrawTextW(dc, right_text, right_len, &right_r,
-                                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-                }
-            }
-        } else if (n > 0) {
-            RECT tr = {tx, r.top, r.right - MulDiv(8, dpi, 96), r.bottom};
-            if (settings_fonts.brand) SelectObject(dc, settings_fonts.brand);
-            SetTextColor(dc, c->ink);
-            if (tr.right > tr.left)
-                DrawTextW(dc, caption, n, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        GetWindowTextW(w, caption, ARRAYSIZE(caption));
+        if (settings_fonts.body) SelectObject(dc, settings_fonts.body);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, ink);
+        BOOL inline_link = settings_is_file_link(w);
+        UINT align = inline_link ? DT_LEFT : DT_CENTER;
+        DrawTextW(dc, caption, -1, &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SIZE text_size;
+        if (inline_link && GetTextExtentPoint32W(dc, caption, (int)wcslen(caption), &text_size)) {
+            int y = (r.top + r.bottom + text_size.cy) / 2 - 1;
+            SetDCPenColor(dc, ink);
+            MoveToEx(dc, r.left, y, NULL);
+            LineTo(dc, min(r.right, r.left + text_size.cx), y);
         }
     } else if (id == SETTINGS_SECONDARY_BTN || id == SETTINGS_ACCENT_BTN || id == SETTINGS_KEYCAP) {
         BOOL accent = id == SETTINGS_ACCENT_BTN;
@@ -1890,7 +2085,7 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
             face = (UiFace){c->hover, c->muted};
             border = c->card_edge;
         } else if (accent) {
-            face = ui_settings_accent_face(c, pressed || (hc && hot));
+            face = ui_settings_accent_face(c, pressed || hot);
             border = hc ? c->ink : face.fill;
         } else if (keycap) {
             // A filled, slightly squarer chip: distinct from the outline secondary button.
@@ -1903,11 +2098,10 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
                 sys_hl ? c->active_ink : c->ink
             };
             // A single light outline at rest; hover/press still show the focus ring color.
-            border = (!hc && (hot || pressed)) ? c->focus : c->card_edge;
+            border = (!hc && (hot || pressed)) ? c->focus : c->edge;
         }
-        // Secondary rows read as 26-28 DIP controls; keycaps stay slimmer than before.
-        RECT face_r = settings_control_face(r, dpi, keycap ? 26 : 28);
-        int rad = MulDiv(accent ? 5 : (keycap ? 3 : 4), dpi, 96);
+        RECT face_r = settings_control_face(r, dpi, keycap ? 26 : 34);
+        int rad = MulDiv(keycap ? 5 : 7, dpi, 96);
         ui_aa_round_rect(dc, face_r, rad, bg, face.fill, border, !accent || hc);
         HFONT font = accent ? settings_fonts.status_bold : settings_fonts.body;
         if (font) SelectObject(dc, font);
@@ -1917,8 +2111,11 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         int n = GetWindowTextW(w, caption, ARRAYSIZE(caption));
         if (n) DrawTextW(dc, caption, n, &face_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     } else {
-        wchar_t caption[192] = {0};
-        int n = GetWindowTextW(w, caption, ARRAYSIZE(caption));
+        wchar_t buffer[192] = {0};
+        int length = GetWindowTextLengthW(w) + 1;
+        wchar_t *long_label = length > (int)ARRAYSIZE(buffer) ? calloc(length, sizeof *long_label) : NULL;
+        wchar_t *caption = long_label ? long_label : buffer;
+        int n = GetWindowTextW(w, caption, long_label ? length : (int)ARRAYSIZE(buffer));
         const WCHAR *draw_text = caption;
         int draw_len = n;
         RECT tr = r;
@@ -1941,16 +2138,17 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         } else if (id == SETTINGS_LABEL) {
             font = settings_fonts.label;
             ink = c->ink;
-        } else if (id == SETTINGS_TRAY) {
-            font = settings_fonts.muted;
-            ink = hc ? c->ink : c->muted;
-            BOOL ok_tray = wcsstr(caption, L"运行中") != NULL;
-            int dot = MulDiv(8, dpi, 96);
-            RECT dr = {r.left + MulDiv(2, dpi, 96), (r.bottom - dot) / 2,
-                       r.left + MulDiv(2, dpi, 96) + dot, (r.bottom + dot) / 2};
-            COLORREF dcolor = ok_tray ? c->success : c->warning;
+        } else if (id == SETTINGS_TRAY || id == SETTINGS_TRANSFER_STATUS) {
+            BOOL tray = id == SETTINGS_TRAY;
+            font = tray ? settings_fonts.muted : settings_fonts.body;
+            ink = tray && !hc ? c->muted : c->ink;
+            BOOL online = wcsstr(caption, tray ? L"运行中" : L"共享已开启") != NULL;
+            int dot = MulDiv(tray ? 6 : 7, dpi, 96);
+            int x = r.left + MulDiv(tray ? 17 : 0, dpi, 96);
+            RECT dr = {x, (r.bottom - dot) / 2, x + dot, (r.bottom + dot) / 2};
+            COLORREF dcolor = online ? c->success : (tray ? c->warning : c->muted);
             ui_aa_circle(dc, dr, bg, dcolor, dcolor, 0);
-            tr.left = dr.right + MulDiv(7, dpi, 96);
+            tr.left = dr.right + MulDiv(tray ? 15 : 9, dpi, 96);
             if (draw_len > 0 && draw_text[0] == L'●') {
                 ++draw_text; --draw_len;
                 while (draw_len > 0 && draw_text[0] == L' ') { ++draw_text; --draw_len; }
@@ -1963,6 +2161,13 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
             int icon_y = (r.bottom - icon_side) / 2;
             ui_aa_info_icon(dc, icon_x, icon_y, icon_side, bg, ink, dpi);
             tr.left = icon_x + icon_side + MulDiv(7, dpi, 96);
+        } else if (id == SETTINGS_CENTER || id == SETTINGS_EMPTY_TITLE) {
+            align = DT_CENTER;
+            font = id == SETTINGS_CENTER ? settings_fonts.muted : settings_fonts.status_bold;
+            ink = id == SETTINGS_CENTER && !hc ? c->muted : c->ink;
+        } else if (id == SETTINGS_WRAPPED) {
+            font = settings_fonts.muted;
+            ink = hc ? c->ink : c->muted;
         } else if (id == SETTINGS_FEEDBACK) {
             font = settings_fonts.muted;
             ink = c->warning;
@@ -1980,26 +2185,26 @@ static BOOL paint_settings_face(HWND w, HDC dc, DWORD_PTR id) {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, ink);
         if (draw_len > 0) {
-            UINT flags = DT_NOPREFIX | (id == SETTINGS_FEEDBACK
-                ? DT_WORDBREAK : (DT_SINGLELINE | DT_VCENTER | align | DT_END_ELLIPSIS));
+            BOOL wraps = id == SETTINGS_FEEDBACK || id == SETTINGS_WRAPPED;
+            UINT flags = DT_NOPREFIX | (wraps ? DT_WORDBREAK | DT_EDITCONTROL
+                : (DT_SINGLELINE | DT_VCENTER | align | DT_END_ELLIPSIS));
             DrawTextW(dc, draw_text, draw_len, &tr, flags);
         }
+        free(long_label);
     }
 
     if (settings_is_button_face(id) && GetFocus() == w &&
         !(SendMessageW(w, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
         RECT fr;
         GetClientRect(w, &fr);
-        // Hug the painted control, not the (larger) click box, so the ring never floats.
-        if (id == SETTINGS_NAV_ACTIVE || id == SETTINGS_NAV_IDLE)
-            fr = settings_control_face(fr, dpi, 30);
-        else if (id == SETTINGS_SECONDARY_BTN || id == SETTINGS_ACCENT_BTN || id == SETTINGS_KEYCAP)
-            fr = settings_control_face(fr, dpi, id == SETTINGS_KEYCAP ? 26 : 28);
-        else if (id == SETTINGS_SELECT_TRIGGER)
-            fr = settings_control_face(fr, dpi, 28);
-        int rad = MulDiv(id == SETTINGS_NAV_ACTIVE || id == SETTINGS_NAV_IDLE ? 6 : 5, dpi, 96) * 2;
+        if (id == SETTINGS_SECONDARY_BTN || id == SETTINGS_ACCENT_BTN || id == SETTINGS_SELECT_TRIGGER)
+            fr = settings_control_face(fr, dpi, 34);
+        int rad = MulDiv(7, dpi, 96) * 2;
         if (id == SETTINGS_SWITCH) {
-            int track_h = MulDiv(17, dpi, 96), track_w = MulDiv(34, dpi, 96);
+            WCHAR label[8] = {0};
+            GetWindowTextW(w, label, ARRAYSIZE(label));
+            BOOL compact = !wcscmp(label, L"共享");
+            int track_h = MulDiv(compact ? 19 : 22, dpi, 96), track_w = MulDiv(compact ? 32 : 38, dpi, 96);
             if (track_w > fr.right) track_w = fr.right;
             if (track_h > fr.bottom) track_h = fr.bottom;
             fr.left = fr.right - track_w;
@@ -2051,7 +2256,7 @@ static void present_settings_face(HWND w, HDC dc, DWORD_PTR face) {
     paint_settings_face(w, dc, face);
 }
 
-static void track_settings_hover(HWND w, UINT msg, DWORD_PTR face) {
+static void track_settings_hover(HWND w, UINT msg) {
     if (msg == WM_MOUSEMOVE) {
         if (GetPropW(w, settings_hover_key)) return;
         // Captured moves can still arrive after the pointer leaves the button.
@@ -2062,10 +2267,7 @@ static void track_settings_hover(HWND w, UINT msg, DWORD_PTR face) {
     } else if (!RemovePropW(w, settings_hover_key)) {
         return;
     }
-    // Only faces whose paint depends on 'hot' need an extra redraw.
-    if (face != SETTINGS_SWITCH && face != SETTINGS_NAV_ACTIVE &&
-        (face != SETTINGS_ACCENT_BTN || settings_colors.high_contrast))
-        InvalidateRect(w, NULL, FALSE);
+    InvalidateRect(w, NULL, FALSE);
 }
 
 static LRESULT CALLBACK settings_face_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp,
@@ -2073,20 +2275,36 @@ static LRESULT CALLBACK settings_face_proc(HWND w, UINT msg, WPARAM wp, LPARAM l
     if (msg == WM_NCDESTROY) {
         free_tile(w);
         if (ref == SETTINGS_TITLE) settings_title = NULL;
-        if (ref == SETTINGS_BRAND) settings_brand = NULL;
         RemovePropW(w, settings_face_key);
         RemovePropW(w, settings_hover_key);
-        RemovePropW(w, settings_bg_key);
         RemoveWindowSubclass(w, settings_face_proc, id);
     }
-    if ((ref == SETTINGS_TITLE || ref == SETTINGS_BRAND) && msg == WM_NCHITTEST) return HTTRANSPARENT;
+    if (ref == SETTINGS_FILE_TILE &&
+        (msg == WM_NCHITTEST || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)) {
+        HWND row = GetParent(w);
+        for (HWND button = GetWindow(row, GW_CHILD); button; button = GetWindow(button, GW_HWNDNEXT)) {
+            if ((DWORD_PTR)GetPropW(button, settings_face_key) != SETTINGS_FEED_BTN) continue;
+            if (msg == WM_NCHITTEST) return HTCLIENT;
+            if (msg == WM_LBUTTONDOWN) { SetCapture(w); return 0; }
+            if (GetCapture() == w) {
+                ReleaseCapture();
+                RECT bounds;
+                POINT point = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                if (GetClientRect(w, &bounds) && PtInRect(&bounds, point)) {
+                    SetFocus(button);
+                    SendMessageW(button, BM_CLICK, 0, 0);
+                }
+            }
+            return 0;
+        }
+    }
+    if (ref == SETTINGS_TITLE && msg == WM_NCHITTEST) return HTTRANSPARENT;
     if (msg == WM_ERASEBKGND) return 1;
     if ((msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) &&
         settings_is_container_face(ref) && !settings_colors.high_contrast) {
         ensure_settings_palette();
         HDC dc = (HDC)wp;
-        uintptr_t own_bg = (uintptr_t)GetPropW(w, settings_bg_key);
-        COLORREF bg = own_bg ? bg_color_for(own_bg, &settings_colors) : settings_parent_bg(w, &settings_colors);
+        COLORREF bg = settings_colors.surface;
         SetTextColor(dc, settings_colors.ink);
         SetBkColor(dc, bg);
         SetBkMode(dc, TRANSPARENT);
@@ -2105,8 +2323,15 @@ static LRESULT CALLBACK settings_face_proc(HWND w, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
     BOOL button = settings_is_button_face(ref);
+    if (ref == SETTINGS_FEED_BTN && msg == WM_SETFOCUS) {
+        GetWindowTextW(w, feed_focus_label, ARRAYSIZE(feed_focus_label));
+        // Progress may change while the details page is open.
+        WCHAR *device = wcschr(feed_focus_label, L'\t');
+        WCHAR *status = device ? wcschr(device + 1, L'\t') : NULL;
+        if (status) *status = 0;
+    }
     if (button && (msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE))
-        track_settings_hover(w, msg, ref);
+        track_settings_hover(w, msg);
     LRESULT result = DefSubclassProc(w, msg, wp, lp);
     // The stock Button class can repaint directly during state/text changes. Keep
     // its auto-check/accessibility semantics, but restore our face immediately.
@@ -2139,98 +2364,53 @@ static LRESULT CALLBACK settings_draw_proc(HWND w, UINT msg, WPARAM wp, LPARAM l
 
 typedef struct {
     HWND sidebar;
-    HWND cards[8];
-    int card_count;
-    HWND banner_card;
-    int active_tab; // 0 = general, 1 = transfer, 2 = update
+    HWND detail_back, feed_focus;
+    BOOL detail;
+    int active_tab;
 } SettingsLayoutScan;
-
-static HWND nth_ancestor_in_settings(HWND w, int steps) {
-    HWND cur = w;
-    for (int i = 0; i < steps && cur; ++i) cur = GetParent(cur);
-    return (cur && cur != settings && IsChild(settings, cur)) ? cur : NULL;
-}
-
-static HWND card_ancestor_in_settings(HWND w, int fallback_steps) {
-    for (HWND cur = GetParent(w); cur && cur != settings; cur = GetParent(cur)) {
-        if (leaf_ui_role(cur) == LEAF_ROLE_CARD) return cur;
-    }
-    return nth_ancestor_in_settings(w, fallback_steps);
-}
-
-static void add_card_hwnd(SettingsLayoutScan *scan, HWND card) {
-    if (!card || scan->card_count >= (int)ARRAYSIZE(scan->cards)) return;
-    for (int i = 0; i < scan->card_count; ++i)
-        if (scan->cards[i] == card) return;
-    scan->cards[scan->card_count++] = card;
-}
 
 static BOOL CALLBACK scan_settings_layout(HWND w, LPARAM lp) {
     SettingsLayoutScan *scan = (SettingsLayoutScan *)lp;
-    wchar_t klass[32], label[192] = {0};
+    wchar_t klass[32], label[128] = {0};
     if (!GetClassNameW(w, klass, ARRAYSIZE(klass))) return TRUE;
     GetWindowTextW(w, label, ARRAYSIZE(label));
     if (!wcscmp(klass, L"Static")) {
-        RemovePropW(w, settings_bg_key);
-        if (leaf_ui_role(w) == LEAF_ROLE_CARD) add_card_hwnd(scan, w);
-        if (!wcscmp(label, L"软件更新") || !wcscmp(label, L"更新通道")) {
-            scan->active_tab = 2;
-        } else if (!wcscmp(label, L"传输") || !wcscmp(label, L"我的设备")) {
-            scan->active_tab = 1;
-        }
-        if (!wcscmp(label, L"区域截图快捷键")) {
-            add_card_hwnd(scan, card_ancestor_in_settings(w, 2));
-        } else if (!wcscmp(label, L"登录 Windows 时启动拾光")) {
-            add_card_hwnd(scan, card_ancestor_in_settings(w, 3));
-        } else if (!wcscmp(label, L"更新通道")) {
-            add_card_hwnd(scan, card_ancestor_in_settings(w, 2));
-        } else if (!wcscmp(label, L"新版本已就绪") || !wcscmp(label, L"发现新版本")) {
-            HWND c = card_ancestor_in_settings(w, 3);
-            if (c) scan->banner_card = c;
-        } else if (!wcscmp(label, L"暂无可用更新") || !wcscmp(label, L"已是最新版本") ||
-                   !wcscmp(label, L"等待自动检查") ||
-                   !wcscmp(label, L"正在检查更新") || !wcscmp(label, L"暂时无法检查更新") ||
-                   !wcscmp(label, L"正在下载更新") || !wcscmp(label, L"正在下载并验证") ||
-                   !wcscmp(label, L"下载未成功") ||
-                   !wcscmp(label, L"正在准备重启")) {
-            add_card_hwnd(scan, card_ancestor_in_settings(w, 3));
-        }
-    } else if (!wcscmp(klass, L"Button")) {
-        if (!wcscmp(label, L"退出拾光")) {
-            HWND p = nth_ancestor_in_settings(w, 1);
-            if (p) scan->sidebar = p;
-        } else if (!wcscmp(label, L"常规") && !scan->sidebar) {
-            HWND p = nth_ancestor_in_settings(w, 2);
-            if (p) scan->sidebar = p;
-        }
+        if (!wcscmp(label, L"软件更新")) scan->active_tab = 2;
+        else if (!wcscmp(label, L"传输详情")) { scan->active_tab = 1; scan->detail = TRUE; }
+        else if (!wcscmp(label, L"传输记录") || !wcscmp(label, L"我的设备") ||
+                 !wcscmp(label, L"添加设备")) scan->active_tab = 1;
+    } else if (!wcscmp(klass, L"Button") && !settings_is_file_link(w) && !wcscmp(label, L"退出拾光")) {
+        scan->sidebar = GetParent(w);
     }
     return TRUE;
 }
 
-static BOOL is_scanned_card(const SettingsLayoutScan *scan, HWND w) {
-    for (int i = 0; i < scan->card_count; ++i)
-        if (scan->cards[i] == w) return TRUE;
-    return FALSE;
-}
-
 static BOOL CALLBACK style_settings_controls(HWND w, LPARAM lp) {
-    const SettingsLayoutScan *scan = (const SettingsLayoutScan *)lp;
-    wchar_t klass[32], label[192] = {0};
+    SettingsLayoutScan *scan = (SettingsLayoutScan *)lp;
+    wchar_t klass[32], label[768] = {0};
     if (!GetClassNameW(w, klass, ARRAYSIZE(klass))) return TRUE;
     int n = GetWindowTextW(w, label, ARRAYSIZE(label));
     uintptr_t role = leaf_ui_role(w);
     UINT_PTR face = 0;
 
     if (!wcscmp(klass, L"Button")) {
-        LONG_PTR bstyle = GetWindowLongPtrW(w, GWL_STYLE);
-        if ((bstyle & BS_TYPEMASK) == BS_AUTOCHECKBOX ||
-            !wcscmp(label, L"登录 Windows 时启动拾光") ||
-            !wcscmp(label, L"自动下载更新"))
+        if (scan->active_tab == 1 && wcschr(label, L'\t')) {
+            face = SETTINGS_FEED_BTN;
+            size_t length = wcslen(feed_focus_label);
+            if (length && length < ARRAYSIZE(label) && label[length] == L'\t' &&
+                !wcsncmp(label, feed_focus_label, length) && !scan->feed_focus) scan->feed_focus = w;
+        }
+        else if (scan->detail && !wcscmp(label, L"‹ 传输记录")) {
+            face = SETTINGS_LINK;
+            scan->detail_back = w;
+        }
+        else if (!wcscmp(label, L"我的设备")) face = SETTINGS_DEVICES_BTN;
+        else if (!wcscmp(label, L"保存文件")) face = SETTINGS_DOWNLOAD_BTN;
+        else if (settings_is_file_link(w)) face = SETTINGS_LINK;
+        else if (!wcscmp(label, L"登录 Windows 时启动拾光") ||
+            !wcscmp(label, L"自动下载更新") || !wcscmp(label, L"共享"))
             face = SETTINGS_SWITCH;
-        else if (role == LEAF_ROLE_SELECT_TRIGGER ||
-                 !wcscmp(label, L"正式版") || !wcscmp(label, L"测试版") ||
-                 !wcscmp(label, L"同一局域网") || !wcscmp(label, L"公网直连") ||
-                 !wcscmp(label, L"自建中继"))
+        else if (role == LEAF_ROLE_SELECT_TRIGGER)
             face = SETTINGS_SELECT_TRIGGER;
         else if (!wcscmp(label, L"常规"))
             face = scan->active_tab == 0 ? SETTINGS_NAV_ACTIVE : SETTINGS_NAV_IDLE;
@@ -2241,16 +2421,23 @@ static BOOL CALLBACK style_settings_controls(HWND w, LPARAM lp) {
         else if (!wcscmp(label, L"重启更新") || !wcscmp(label, L"下载更新") ||
                  !wcscmp(label, L"重试下载") || !wcscmp(label, L"检查并安装更新") ||
                  !wcscmp(label, L"开启共享") || !wcscmp(label, L"批准此设备") ||
+                 !wcscmp(label, L"添加设备") || !wcscmp(label, L"手工添加") ||
                  !wcscmp(label, L"确认停止") || !wcscmp(label, L"确认撤销"))
             face = SETTINGS_ACCENT_BTN;
+        else if (!wcscmp(label, L"退出拾光")) face = SETTINGS_QUIT;
+        else if (!wcscmp(label, L"我的设备 ›") || !wcscmp(label, L"复制指纹") ||
+                 !wcsncmp(label, L"‹ ", 2)) face = SETTINGS_LINK;
         else if (!wcscmp(label, L"更改") || !wcscmp(label, L"重新录入") ||
-                 !wcscmp(label, L"取消录入") || !wcscmp(label, L"退出拾光") ||
-                 !wcscmp(label, L"取消自动安装") || !wcscmp(label, L"我的设备 ›") ||
-                 !wcscmp(label, L"‹ 传输") || !wcscmp(label, L"关闭共享") ||
+                 !wcscmp(label, L"取消录入") || !wcscmp(label, L"重试保存关闭") ||
+                 !wcscmp(label, L"取消自动安装") || !wcscmp(label, L"关闭共享") ||
+                 !wcscmp(label, L"同一局域网") || !wcscmp(label, L"公网直连") ||
+                 !wcscmp(label, L"自建中继") || !wcsncmp(label, L"✓  ", 3) ||
+                 !wcscmp(label, L"复制密钥") || wcsstr(label, L"共享密钥…") ||
                  !wcscmp(label, L"查看去向 ›") || !wcscmp(label, L"收起去向") ||
-                 !wcscmp(label, L"保存…") || !wcscmp(label, L"停止") ||
+                 !wcscmp(label, L"保存…") || !wcscmp(label, L"另存…") || !wcscmp(label, L"停止") ||
+                 !wcscmp(label, L"暂停") || !wcscmp(label, L"继续") || !wcscmp(label, L"重试") ||
                  !wcscmp(label, L"暂不停止") || !wcscmp(label, L"撤销") ||
-                 !wcscmp(label, L"暂不撤销") || !wcscmp(label, L"复制指纹") ||
+                 !wcscmp(label, L"暂不撤销") ||
                  !wcscmp(label, L"填入") || !wcscmp(label, L"生成 256 位密钥") ||
                  !wcscmp(label, L"派生中继准入值") || !wcscmp(label, L"复制准入值"))
             face = SETTINGS_SECONDARY_BTN;
@@ -2258,14 +2445,7 @@ static BOOL CALLBACK style_settings_controls(HWND w, LPARAM lp) {
         else if (!wcscmp(label, L"关闭")) face = SETTINGS_CLOSE;
     } else if (!wcscmp(klass, L"Static")) {
         if (w == scan->sidebar) {
-            SetPropW(w, settings_bg_key, (HANDLE)(uintptr_t)BG_SIDEBAR);
             face = SETTINGS_SIDEBAR;
-        } else if (w == scan->banner_card) {
-            SetPropW(w, settings_bg_key, (HANDLE)(uintptr_t)BG_BANNER);
-            face = SETTINGS_BANNER_BOX;
-        } else if (is_scanned_card(scan, w)) {
-            SetPropW(w, settings_bg_key, (HANDLE)(uintptr_t)BG_CARD);
-            face = SETTINGS_CARD_BOX;
         } else if (role == LEAF_ROLE_SEPARATOR) {
             face = SETTINGS_DIVIDER;
         } else if (GetWindow(w, GW_CHILD) != NULL) {
@@ -2282,17 +2462,24 @@ static BOOL CALLBACK style_settings_controls(HWND w, LPARAM lp) {
             face = SETTINGS_FILE_TILE;
         } else if (role == LEAF_ROLE_KBD) {
             face = SETTINGS_KEYCAP;
-        } else if (!wcscmp(label, L"拾光截图 · 设置") || !wcscmp(label, L"拾光截图 / 设置")) {
+        } else if (!wcscmp(label, L"拾光截图")) {
             face = SETTINGS_TITLE;
             settings_title = w;
-        } else if (!wcscmp(label, L"拾光截图")) {
-            face = SETTINGS_BRAND;
-            settings_brand = w;
-        } else if (!wcscmp(label, L"常规") || !wcscmp(label, L"传输") ||
-                   !wcscmp(label, L"我的设备") || !wcscmp(label, L"软件更新")) {
+        } else if (!wcscmp(label, L"常规") || !wcscmp(label, L"传输记录") || !wcscmp(label, L"传输详情") ||
+                   !wcscmp(label, L"我的设备") || !wcscmp(label, L"软件更新") ||
+                   !wcscmp(label, L"添加设备")) {
             face = SETTINGS_PAGE_TITLE;
+        } else if (!wcscmp(label, L"设备互传")) {
+            face = SETTINGS_DEVICES_ART;
+        } else if (!wcscmp(label, L"暂时无法读取传输记录")) {
+            face = SETTINGS_EMPTY_TITLE;
+        } else if (!wcscmp(label, L"开启共享后，截图或复制的文件") ||
+                   !wcscmp(label, L"截图或复制的文件") ||
+                   !wcscmp(label, L"会自动发送给已就绪的设备。")) {
+            face = SETTINGS_CENTER;
         } else if (label[0] == L'●') {
-            face = SETTINGS_TRAY;
+            face = wcsstr(label, L"托盘") || wcsstr(label, L"通知区域") ?
+                SETTINGS_TRAY : SETTINGS_TRANSFER_STATUS;
         } else if (!wcsncmp(label, L"关闭设置窗口后", 7) || !wcsncmp(label, L"通知区域图标不可用，", 10)) {
             face = SETTINGS_INFO_NOTE;
         } else if (label[0] == L'ⓘ' || !wcsncmp(label, L"无法", 2) || !wcsncmp(label, L"已有", 2)) {
@@ -2311,6 +2498,8 @@ static BOOL CALLBACK style_settings_controls(HWND w, LPARAM lp) {
             face = SETTINGS_STATUS_BOLD;
         } else if (!wcscmp(label, L"区域截图快捷键") || !wcscmp(label, L"更新通道") ||
                    !wcscmp(label, L"自动下载更新") || !wcscmp(label, L"登录 Windows 时启动拾光") ||
+                   !wcscmp(label, L"手动更新") || !wcscmp(label, L"本机设备指纹") ||
+                   !wcsncmp(label, L"已批准设备", 5) ||
                    !wcscmp(label, L"暂无可用更新") || !wcscmp(label, L"已是最新版本") ||
                    !wcscmp(label, L"等待自动检查") ||
                    !wcscmp(label, L"正在检查更新") || !wcscmp(label, L"暂时无法检查更新") ||
@@ -2323,7 +2512,10 @@ static BOOL CALLBACK style_settings_controls(HWND w, LPARAM lp) {
         } else if (!wcscmp(label, L"+")) {
             face = SETTINGS_PLUS;
         } else {
-            face = SETTINGS_MUTED;
+            RECT r;
+            int dpi = (int)GetDpiForWindow(w);
+            face = GetClientRect(w, &r) && r.bottom >= MulDiv(38, dpi ? dpi : 96, 96)
+                ? SETTINGS_WRAPPED : SETTINGS_MUTED;
         }
     }
     if (face && SetWindowSubclass(w, settings_face_proc, 1, face) &&
@@ -2374,14 +2566,14 @@ void sg_style_settings(void) {
     if (settings) {
         ensure_settings_palette();
         settings_title = NULL;
-        settings_brand = NULL;
         SettingsLayoutScan scan = {0};
         EnumChildWindows(settings, scan_settings_layout, (LPARAM)&scan);
-        if (scan.sidebar) SetPropW(scan.sidebar, settings_bg_key, (HANDLE)(uintptr_t)BG_SIDEBAR);
-        for (int i = 0; i < scan.card_count; ++i)
-            SetPropW(scan.cards[i], settings_bg_key, (HANDLE)(uintptr_t)BG_CARD);
-        if (scan.banner_card) SetPropW(scan.banner_card, settings_bg_key, (HANDLE)(uintptr_t)BG_BANNER);
         EnumChildWindows(settings, style_settings_controls, (LPARAM)&scan);
+        if (settings_showed_detail != scan.detail && GetForegroundWindow() == settings) {
+            HWND next = scan.detail ? scan.detail_back : scan.feed_focus;
+            if (next) SetFocus(next);
+        }
+        settings_showed_detail = scan.detail;
         invalidate_select_popups();
         RedrawWindow(settings, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
@@ -2418,6 +2610,11 @@ static LRESULT CALLBACK settings_subclass(HWND w, UINT msg, WPARAM wp, LPARAM lp
         SetDCBrushColor(dc, settings_colors.surface);
         return (LRESULT)GetStockObject(DC_BRUSH);
     }
+    if (msg == RECEIPT_PREVIEW_READY) {
+        finish_receipt_preview();
+        RedrawWindow(w, NULL, NULL, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
+        return 0;
+    }
     if (msg == WM_DPICHANGED || msg == WM_THEMECHANGED || msg == WM_SETTINGCHANGE ||
         msg == WM_SYSCOLORCHANGE) {
         LRESULT result = DefSubclassProc(w, msg, wp, lp);
@@ -2427,13 +2624,11 @@ static LRESULT CALLBACK settings_subclass(HWND w, UINT msg, WPARAM wp, LPARAM lp
         sg_style_settings();
         return result;
     }
-    if (msg == WM_NCHITTEST && (settings_title || settings_brand) && !IsIconic(w)) {
+    if (msg == WM_NCHITTEST && settings_title && !IsIconic(w)) {
         LRESULT hit = DefSubclassProc(w, msg, wp, lp);
         RECT caption;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (hit == HTCLIENT && settings_title && GetWindowRect(settings_title, &caption) &&
-            PtInRect(&caption, pt)) return HTCAPTION;
-        if (hit == HTCLIENT && settings_brand && GetWindowRect(settings_brand, &caption) &&
             PtInRect(&caption, pt)) return HTCAPTION;
         return hit;
     }
@@ -2444,9 +2639,11 @@ static LRESULT CALLBACK settings_subclass(HWND w, UINT msg, WPARAM wp, LPARAM lp
     }
     if (msg == WM_NCDESTROY) {
         sg_record_hotkey(0);
+        finish_receipt_preview();
         clear_settings_fonts();
         settings_title = NULL;
-        settings_brand = NULL;
+        feed_focus_label[0] = 0;
+        settings_showed_detail = FALSE;
         settings = NULL;
         RemoveWindowSubclass(w, settings_subclass, id);
     }
@@ -2460,7 +2657,7 @@ int sg_bind_settings(HWND w) {
     // Win32 shows a disabled maximize button beside an enabled minimize button.
     // Use two native Button children in the caption instead, retaining system commands.
     LONG_PTR style = GetWindowLongPtrW(w, GWL_STYLE);
-    DWORD border_style = (DWORD)((style & ~(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX)) | WS_BORDER);
+    DWORD border_style = (DWORD)(style & ~(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX));
     RECT frame;
     if (!GetClientRect(w, &frame) || !AdjustWindowRectExForDpi(&frame, border_style, FALSE,
         (DWORD)GetWindowLongPtrW(w, GWL_EXSTYLE), GetDpiForWindow(w))) return 0;
@@ -2481,6 +2678,8 @@ int sg_bind_settings(HWND w) {
 
     DWORD rounded = 2; // DWMWCP_ROUND; on older Windows this preference is ignored.
     DwmSetWindowAttribute(w, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &rounded, sizeof rounded);
+    DWORD no_border = 0xfffffffeu; // DWMWA_COLOR_NONE
+    DwmSetWindowAttribute(w, 34 /* DWMWA_BORDER_COLOR */, &no_border, sizeof no_border);
     SendMessageW(w, WM_SETICON, ICON_SMALL, (LPARAM)small_icon);
     SendMessageW(w, WM_SETICON, ICON_BIG, (LPARAM)large_icon);
     return 1;
@@ -2671,7 +2870,7 @@ static void tray_menu(void) {
     AppendMenuW(menu, MF_STRING, CMD_SHARE, SGActive() ? L"传输（共享中）…" : L"传输…");
     AppendMenuW(menu, MF_STRING, CMD_SETTINGS, L"设置…");
     if (update_available) AppendMenuW(menu, MF_STRING, CMD_UPDATE, L"重启更新");
-    AppendMenuW(menu, MF_STRING, CMD_EXIT, L"退出");
+    AppendMenuW(menu, MF_STRING, CMD_ASK_EXIT, L"退出");
     POINT p;
     int chosen = 0;
     menu_open = TRUE;
@@ -2800,6 +2999,15 @@ static LRESULT CALLBACK owner_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 notice(L"暂时无法开始重启更新，请稍后再试。");
             break;
         case CMD_EXIT: PostQuitMessage(0); break;
+        case CMD_ASK_EXIT: {
+            HWND parent = settings && IsWindowVisible(settings) ? settings : w;
+            menu_open = TRUE;
+            int answer = MessageBoxW(parent, L"退出后将停止截图快捷键和跨设备传输。\n确定退出拾光？",
+                L"退出拾光", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+            menu_open = FALSE;
+            if (answer == IDYES) PostQuitMessage(0);
+            break;
+        }
         }
         return 0;
     }
@@ -2887,6 +3095,7 @@ void sg_stop(void) {
 }
 
 void sg_exit(void) { PostMessageW(owner, COMMAND_MSG, CMD_EXIT, 0); }
+void sg_confirm_exit(void) { PostMessageW(owner, COMMAND_MSG, CMD_ASK_EXIT, 0); }
 
 void sg_fatal(const char *message) {
     wchar_t detail[512];

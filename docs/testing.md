@@ -108,4 +108,6 @@ rm -r "$classes"
 `tests/SafExportTest.java` 使用 Robolectric API 28 的 Android 框架 FileSystemProvider，在临时目录执行真正的文件写入、重命名和删除，注入输出流写/刷新/关闭失败。设置 `SG_SAF_LARGE=1` 并预留至少 1 GiB 临时空间，可增加单项 257 MiB+ 导出和摘要比对。仅用于宿主验证，不代表真机系统选择器和 OEM 授权已实测。
 
 
-原生传输定点回归：用固定 Leaf 源码运行 `nim c -r --path:../leaf/src tests/transfer_view_test.nim`，检查密钥未进入普通输入框、终态汇总及逐目标停止/确认回调。Android 的 `tests/TransferModelTest.java` 可在 JVM 与 `TransferModel.java` 一起编译运行；`tests/InboxFormTest.java` 用 JUnit 4 / Robolectric API 28、35 运行真实表单和文件行（仅替代 JNI，对乱序回调有受控延迟）。这些测试不等同于系统选择器、真实托盘、设备交互或视觉验收。
+原生传输定点回归使用固定 Leaf 源码运行 `nim c -r --path:../leaf/src tests/transfer_view_test.nim`。检查日期分组、收件详情与快速保存入口、密钥输入边界和逐目标操作。设置能力测试覆盖 96 和 144 DPI 下的五条首屏与滚动区域。Windows 上可使用独立的 `tests/transfer_flow_win.nim` 测试宿主加载合成收件目录，检查生产视图、缩略图及 Windows 保存窗口。真实暂停与继续由共享引擎的 `TestNativePauseDeliveryResendsOnlyTheSelectedTarget` 测试连接覆盖。
+
+Android 的 `tests/TransferModelTest.java` 可在 JVM 与 `TransferModel.java` 一起编译运行；`tests/InboxFormTest.java` 用 JUnit 4 / Robolectric API 28、35 运行真实表单和文件行（仅替代 JNI，对乱序回调有受控延迟）。系统选择器、真实托盘、设备交互和视觉效果各需现场核对。

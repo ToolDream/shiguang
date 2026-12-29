@@ -104,7 +104,7 @@ func (d *Device) refState(it Item, grant, mode string, n int64, ack bool) error 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	old, ok := d.entries["out"+it.ID]
-	if !ok || old.Generation != it.Generation || has(old.held, grant) || !has(old.Audience, grant) || old.Ref == nil {
+	if !ok || old.Generation != it.Generation || has(old.held, grant) || !has(old.Audience, grant) || old.Ref == nil || (!ack && has(old.Paused, grant)) {
 		return denied
 	}
 	if mode != "lan" {

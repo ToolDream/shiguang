@@ -18,11 +18,16 @@ func (it Item) deliveryID(grant string) string {
 	return digest([]byte(it.ID + "/" + it.Generation + "/" + grant))
 }
 
+func (it Item) canOffer(grant string) bool {
+	return has(it.Audience, grant) && !has(it.held, grant) && !has(it.Paused, grant)
+}
+
 type deliveryRow struct {
 	FileID, ID, Pin, Device, Name, Status string
 	Sent, Total                           int64
 	Created                               int64 `json:",omitempty"`
 	Cancelable                            bool
+	Retryable                             bool `json:",omitempty"`
 }
 type deliveryResult struct {
 	deliveryRow
@@ -38,7 +43,9 @@ func (it Item) result(peer Peer, status string, sent int64) deliveryResult {
 	// FileID groups targets of the same capture for display only. A cancel always
 	// requires the separate, grant-bound ID below.
 	fileID := digest([]byte("panel-file/v1/" + it.ID + "/" + it.Generation))
-	return deliveryResult{deliveryRow{fileID, it.deliveryID(grant), peer.Pin, device, it.Name, status, sent, it.Size, it.Created, status != "received" && status != "cancelled"}, grant}
+	return deliveryResult{deliveryRow{FileID: fileID, ID: it.deliveryID(grant), Pin: peer.Pin,
+		Device: device, Name: it.Name, Status: status, Sent: sent, Total: it.Size,
+		Created: it.Created, Cancelable: status != "received" && status != "cancelled"}, grant}
 }
 
 // Caller holds mu. Late writer/manifest results must not alter a recapture or
@@ -46,7 +53,7 @@ func (it Item) result(peer Peer, status string, sent int64) deliveryResult {
 func (d *Device) recordAttempt(it Item, p Peer, status string, sent int64, skipped bool) {
 	grant := p.audience()
 	cur, ok := d.entries["out"+it.ID]
-	if !ok || cur.Generation != it.Generation || !has(cur.Audience, grant) {
+	if !ok || cur.Generation != it.Generation || !cur.canOffer(grant) {
 		return
 	}
 	if skipped && cur.last[grant].Status == "confirming" {
@@ -74,6 +81,7 @@ type deliveryStream struct {
 	total, written int64
 	published      atomic.Int64
 	next           time.Time
+	paused         bool // guarded by Device.mu
 }
 
 func (s *deliveryStream) Write(p []byte) (int, error) {
@@ -107,6 +115,7 @@ func (d *Device) interruptOld(it Item) {
 
 func (d *Device) removeTarget(it Item, grant string) error {
 	it.Audience = slices.DeleteFunc(slices.Clone(it.Audience), func(a string) bool { return a == grant })
+	it.Paused = slices.DeleteFunc(slices.Clone(it.Paused), func(a string) bool { return a == grant })
 	if len(it.Audience) > 0 {
 		return d.writeRef(it)
 	}
@@ -123,6 +132,50 @@ func (d *Device) removeTarget(it Item, grant string) error {
 	// A cleanup error cannot make the unpublished route eligible again.
 	_ = os.RemoveAll(retired)
 	return nil
+}
+
+func (d *Device) pauseDelivery(id, pin string, pause bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	peer := d.cfg.Peers[pin]
+	grant := peer.audience()
+	if grant == "" || !validID(id) {
+		return denied
+	}
+	for k, it := range d.entries {
+		if k != "out"+it.ID || !has(it.Audience, grant) || it.deliveryID(grant) != id || has(it.held, grant) {
+			continue
+		}
+		if pause == has(it.Paused, grant) {
+			return nil
+		}
+		it.Paused = slices.Clone(it.Paused)
+		if pause {
+			it.Paused = append(it.Paused, grant)
+		} else {
+			it.Paused = slices.DeleteFunc(it.Paused, func(a string) bool { return a == grant })
+		}
+		if e := d.writeRef(it); e != nil {
+			return errors.New("无法保存投递状态，请检查存储并重试")
+		}
+		if pause {
+			if s := d.streams[id]; s != nil {
+				s.paused = true
+				if it.last == nil {
+					it.last = make(map[string]deliveryResult)
+				}
+				r := it.result(peer, "paused", s.published.Load())
+				r.Total = s.total
+				it.last[grant] = r
+				d.entries[k] = it
+				s.stop()
+			}
+		} else {
+			delete(it.last, grant)
+		}
+		return nil
+	}
+	return errors.New("本次投递已结束或失效，请刷新")
 }
 
 func (d *Device) cancelDelivery(id, pin string) error {
@@ -202,7 +255,9 @@ func (d *Device) outgoing() []deliveryRow {
 			}
 			if has(it.held, grant) {
 				row.Status = "error"
-			} else if s := d.streams[row.ID]; s != nil {
+			} else if has(it.Paused, grant) {
+				row.Status = "paused"
+			} else if s := d.streams[row.ID]; s != nil && !s.paused {
 				row.Total = s.total
 				row.Sent = s.published.Load()
 				row.Status = "sending"
@@ -246,6 +301,7 @@ func (d *Device) outgoing() []deliveryRow {
 			row.Sent = 0
 			row.Status = "waiting"
 		}
+		row.Retryable = row.Status == "error" || row.Status == "unavailable"
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Name != rows[j].Name {

@@ -30,7 +30,8 @@ proc notify() =
 
 proc initUpdates*() =
   try:
-    service = newUpdateService(updateDataDir(), installedBuild(), UpdatePublicKey, fetchUpdateHttps, getAppDir())
+    service = newUpdateService(updateDataDir(), installedBuild(), UpdatePublicKey, fetchUpdateHttps,
+      updateAppFile().parentDir)
   except CatchableError as e:
     bridgeError = e.msg
 
@@ -119,12 +120,13 @@ proc restartForUpdate*(safeToExit: bool): bool =
   let stage = service.beginRestart(safeToExit)
   if stage.isNone: return false
   try:
-    if getAppFilename().extractFilename().toLowerAscii() != AppName:
+    let app = updateAppFile()
+    if app.extractFilename().toLowerAscii() != AppName:
       raise newException(ValueError, "the portable executable must retain its original file name")
     let work = stage.get.directory.parentDir
     persistPrepared(work / PreparedManifest, stage.get.manifestBody)
     persistPrepared(work / PreparedSignature, stage.get.signature)
-    copyAndLaunch(work, getAppDir(), stage.get)
+    copyAndLaunch(work, app.parentDir, stage.get)
     result = true
   except CatchableError as e:
     service.restartFailed(e.msg)
@@ -144,7 +146,7 @@ proc closeUpdateStartup*() =
 proc guardUpdateStartup*(): bool =
   ## Keep the gate and pins until the process exits. The installing helper and
   ## its new child inherit the same gate, so there is no unlocked handoff.
-  let dir = getAppDir()
+  let dir = updateAppFile().parentDir
   let confirm = confirmationMode()
   let inherited = if confirm:
       (if paramCount() == 5: handleArg(paramStr(5))

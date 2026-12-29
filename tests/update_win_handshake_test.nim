@@ -1,4 +1,4 @@
-import std/[os, tempfiles, unittest]
+import std/[os, strutils, tempfiles, unittest]
 import ../src/[update_install, update_windows]
 import update_package_fixture
 
@@ -8,6 +8,8 @@ proc createFixtureDir(path: WideCString; security: pointer): int32
   {.stdcall, dynlib: "kernel32", importc: "CreateDirectoryW".}
 
 if paramCount() == 5 and paramStr(1) == "--update-ready":
+  let pin = pinUpdateDir(updateAppFile().parentDir)
+  defer: unpinUpdateDir(pin)
   if getEnv("SG_FIXTURE_CRASH") == "before-ready": quit(7)
   let ready = handleArg(paramStr(2))
   let go = handleArg(paramStr(3))
@@ -19,6 +21,12 @@ if paramCount() == 5 and paramStr(1) == "--update-ready":
   quit(0)
 
 suite "Windows updater startup confirmation":
+  test "normalizing an update path refuses nonlocal and ambiguous paths":
+    for path in [r"relative\install", r"\\server\share\install", r"\\.\C:\install",
+                 r"\\?\UNC\server\share\install", r"C:\install:stream", r"\\?\C:\install."]:
+      expect OSError:
+        discard updatePath(path)
+
   test "the inherited gate blocks other regular startup and an ACK is required":
     let root = createTempDir("sg-update-gate-", "")
     defer: removeDir(root)
@@ -51,6 +59,25 @@ suite "Windows updater startup confirmation":
     check releaseStartup(go) != 0
     check childAcknowledged(child, ack) == 0
     check childFinish(child, ready, go, ack, 0) != 0
+
+  test "the update path and inherited launch work beyond MAX_PATH":
+    let shortRoot = createTempDir("sg-update-long-", "")
+    let root = updatePath(shortRoot)
+    defer: removeDir(root)
+    let dir = root / repeat('a', 244 - shortRoot.len)
+    createDir(dir)
+    let exe = dir / "shiguang-long-child.exe"
+    copyFile(updateAppFile(), exe)
+    let gate = enterUpdateGate(root, dir, 0)
+    require gate != 0
+    defer: closeUpdateHandle(gate)
+    var child, ready, go, ack: uint
+    require startChild(newWideCString(exe), newWideCString(dir),
+      gate, addr child, addr ready, addr go, addr ack) != 0
+    defer: check childFinish(child, ready, go, ack, 0) != 0
+    check childReady(child, ready) != 0
+    check releaseStartup(go) != 0
+    check childAcknowledged(child, ack) != 0
 
   test "pin prevents renaming an ancestor and rejects substituting the install identity":
     let root = createTempDir("sg-update-identity-", "")

@@ -373,7 +373,7 @@ func (d *Device) offer(c net.Conn, pin, mode, grant string, pending *int) error 
 	sent := map[string]Item{}
 	v := []manifest{}
 	for _, it := range d.items(true) {
-		if (mode == "lan" || (!it.LANOnly && it.Size <= MaxFile)) && grant != "" && has(it.Audience, grant) && !has(it.held, grant) {
+		if (mode == "lan" || (!it.LANOnly && it.Size <= MaxFile)) && grant != "" && it.canOffer(grant) {
 			if it.Ref != nil {
 				root, st, e := it.Ref.locate()
 				if e != nil {
@@ -504,7 +504,7 @@ func (d *Device) pull(c net.Conn, pin, mode string, live func() bool, pending *i
 		}
 		free -= reserveSpace + d.stageBytes
 		for _, m := range offers {
-			it := Item{ID: m.ID, Name: m.Name, Size: m.Size, LANOnly: lan}
+			it := Item{ID: m.ID, Name: m.Name, Size: m.Size, LANOnly: lan, From: pin}
 			// Validate BEFORE checking for a duplicate already in the LAN inbox.
 			if !validItem(it) || (!lan && it.Size > MaxFile) {
 				return denied
@@ -653,7 +653,7 @@ func (d *Device) sendPayload(c net.Conn, it Item, pin, grant, mode string) (err 
 	d.mu.Lock()
 	cur, ok := d.entries["out"+it.ID]
 	peer := d.cfg.Peers[pin]
-	if !ok || !d.on || peer.audience() != grant || cur.Generation != it.Generation || has(cur.held, grant) || !has(cur.Audience, grant) || d.streams[id] != nil {
+	if !ok || !d.on || peer.audience() != grant || cur.Generation != it.Generation || !cur.canOffer(grant) || d.streams[id] != nil {
 		d.mu.Unlock()
 		return denied
 	}
@@ -665,7 +665,7 @@ func (d *Device) sendPayload(c net.Conn, it Item, pin, grant, mode string) (err 
 		delete(d.streams, id)
 		if err == nil && it.Ref != nil {
 			d.remember(it.result(peer, "received", it.Size))
-		} else {
+		} else if !stream.paused {
 			status := "confirming"
 			if errors.Is(err, errNotStored) {
 				status = "waiting"

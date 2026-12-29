@@ -1,6 +1,6 @@
 import leaf
 import leaf/native_theme
-import std/[options, strutils, times]
+import std/[options, strutils, times, unicode]
 import updater, update_policy, transfer_model
 import leaf/ui as standard
 
@@ -31,12 +31,12 @@ proc chordNames(chord: uint32): seq[string] =
   result.add(mainKey(chord and 255))
 
 proc keycapWidth(name: string): int =
-  case name.len
-  of 0..1: 32
-  of 2: 36
-  of 3: 42
-  of 4: 48
-  else: 56
+  case name.runeLen
+  of 0..1: 26
+  of 2: 32
+  of 3: 36
+  of 4: 40
+  else: 48
 
 proc caps(chord: uint32): seq[Node] =
   if chord == 0:
@@ -47,7 +47,7 @@ proc caps(chord: uint32): seq[Node] =
     # Keep standard.kbd semantics while sizing each keycap to match the mockup proportions.
     let keycap = standard.kbd(name, key = "cap-" & $i)
     result.add(ui(NodeKind.tag, key = keycap.key, text = name,
-      styles = style({"width": $keycapWidth(name), "height": "32"}),
+      styles = style({"width": $keycapWidth(name), "height": "26"}),
       attributes = keycap.attributes))
 
 proc shortcutFeedback*(outcome: cint, active: uint32): string =
@@ -65,8 +65,10 @@ type
     stGeneral, stTransfer, stUpdate
   TransferActionKind* = enum
     taPowerOn, taPowerOff, taOpenDevices, taCloseDevices,
-    taToggleDestinations, taAskCancelDelivery, taDismissCancelDelivery, taConfirmCancelDelivery,
-    taExportInbox, taCopyPin, taSelectFound, taModeOpen, taModeChange,
+    taOpenDetails, taCloseDetails, taPauseDelivery, taResumeDelivery, taRetryDelivery,
+    taAskCancelDelivery, taDismissCancelDelivery, taConfirmCancelDelivery,
+    taExportInbox, taCopyPin, taAddDevice, taBackToDevices, taManualDevice,
+    taSelectFound, taModeChange,
     taEditAddr, taEditPin, taEditKey, taToggleVerify,
     taGenerateKey, taCopyKey, taDerivePermit, taCopyPermit, taApprovePeer,
     taAskRevokePeer, taDismissRevokePeer, taConfirmRevokePeer
@@ -75,15 +77,18 @@ type
     arg1*: string
     arg2*: string
     flag*: bool
+  PairStep* = enum
+    psDevices, psChoose, psDetails
   TransferUi* = object
     state*: TransferState
     showDevices*: bool
-    expandedFileId*: string
+    detailKey*: string
+    savedInbox*: seq[string]
     pendingCancelKey*: string
     pendingRevokePin*: string
     feedback*: string
     pairMode*: string
-    pairModeOpen*: bool
+    pairStep*: PairStep
     pairAddr*: string
     pairPin*: string
     pairKey*: string
@@ -149,6 +154,7 @@ func checkFailureText*(failure: UpdateFailure): string =
   of ufNone: ""
   of ufInstalledInventory:
     "当前安装缺少或无法验证更新签名，请退出并完整解压官方便携包。"
+  of ufInstalledIo: "无法读取当前安装的更新文件，请检查目录权限和文件占用后重试。"
   of ufNetwork: "无法连接更新服务器或响应异常，请检查网络后重试。"
   of ufRemoteSignature: "符合条件的更新包未通过签名验证，本次没有安装任何更新。"
   of ufPersistence: "无法保存更新检查状态，本次检查没有开始。"
@@ -161,21 +167,48 @@ proc lastCheckLabel(stamp: int64): string =
   else: fromUnix(stamp).local.format("yyyy-MM-dd HH:mm")
 
 const
-  settingsTitle* = "拾光截图 · 设置"
+  settingsTitle* = "拾光截图"
   settingsWidth* = 680
   settingsHeight* = 436
   settingsSidebarWidth* = 180
   settingsCaptionHeight* = 44
 
-proc settingsCard(key: string, children: seq[Node], gap = "12"): Node =
-  ui(NodeKind.column, key = key, children = children, attributes = standard.card(@[]).attributes,
-    styles = style({"width": "full", "padding": "16", "gap": gap}))
+  settingsBodyInset* = 22
+  settingsBodyWidth = settingsWidth - settingsSidebarWidth - 2 * settingsBodyInset
+
+proc section(key: string, children: seq[Node], gap = "12"): Node =
+  column(children, key = key, styles = style({"width": "full", "gap": gap}))
+
+proc settingRow(key: string, children: seq[Node], height: int): Node =
+  row(children, key = key, styles = style({"width": "full", "height": $height,
+    "gap": "10", "justify": "between", "align": "center"}))
+
+proc lineText(value, key: string, height = 20, grow = false): Node =
+  text(value, key = key, styles = style({"width": "full", "height": $height,
+    "flex_grow": $(if grow: 1 else: 0), "flex_shrink": $(if grow: 1 else: 0)}))
+
+proc detailText(value, key: string, grow = false): Node =
+  # GDI lays out the actual lines. Reserve a full-width glyph for each
+  # non-ASCII rune and room to wrap at a word boundary.
+  var units = 0
+  for c in value.runes:
+    units += (if not grow and int(c) < 128: 1 else: 2)
+  let perLine = (settingsBodyWidth - (if grow: 60 else: 20)) div 7
+  lineText(value, key, 20 * max(1, (units + perLine - 1) div perLine), grow)
+
+proc settingsScroll(key: string, children: seq[Node], gap = "8"): Node =
+  let content = standard.scrollAreaContent(children, key = key & "-content")
+  let spaced = ui(NodeKind.column, key = content.key, children = children,
+    attributes = content.attributes, styles = style({"width": "full", "gap": gap}))
+  let viewport = standard.scrollArea(spaced, height = 1, key = key)
+  ui(NodeKind.column, key = key, children = viewport.children, attributes = viewport.attributes,
+    styles = style({"width": "full", "height": "1", "flex_grow": "1"}))
 
 proc generalPage(chord: uint32, recording: bool, status: string, trayReady: bool,
                  toggleRecording: Callback, startup: cint, startupError: bool,
                  onStartup: Callback): seq[Node] =
   let entry = if recording:
-    @[text("请按下新组合键  ·  Esc 取消", key = "recording", styles = style({"height": "22"}))]
+    @[lineText("请按下新组合键  ·  Esc 取消", "recording", grow = true)]
   else: caps(chord)
   let changeLabel = if recording: "取消录入" elif status.len != 0: "重新录入" else: "更改"
   let startupStatus = case startup
@@ -183,55 +216,43 @@ proc generalPage(chord: uint32, recording: bool, status: string, trayReady: bool
     of 1: "已注册，实际启动由 Windows 设置或策略决定"
     of 2: "已有其他路径的同名启动项，未改动"
     else: "无法读取启动项状态"
-  let startupFeedback =
-    if startupError or startup > 1:
-      @[text((if startupError: "无法更新启动项。当前：" else: "") & startupStatus,
-        key = "startup-status", styles = style({"width": "full", "height": "24"}))]
-    else: @[]
-  let shortcutFeedback =
-    if status.len > 0: @[text("ⓘ  " & status, key = "feedback",
-      styles = style({"width": "full", "height": "24"}))]
-    else: @[]
-  let generalCard = settingsCard("general-settings", @[
-    column(@[
-      text("区域截图快捷键", key = "heading", styles = style({"width": "full", "height": "20"})),
-      text("按下当前组合键，即可开始框选。", key = "description",
-        styles = style({"width": "full", "height": "18"}))
-    ], key = "shortcut-labels", styles = style({"width": "full", "gap": "2"})),
-    row(@[
-      row(entry, key = "caps", styles = style({"width": "full", "flex_grow": "1",
-        "gap": "4", "align": "center"})),
-      leaf.button(changeLabel, onClick = toggleRecording, key = "change",
-        styles = style({"width": "88", "height": "34"}))
-    ], key = "shortcut", styles = style({"width": "full", "height": "34", "gap": "10",
-      "justify": "between", "align": "center"}))
-  ] & shortcutFeedback & @[
-    standard.separator(key = "general-divider"),
-    row(@[
+  let trayNote = if trayReady: "关闭设置窗口后，拾光仍在托盘待命。"
+    else: "通知区域图标不可用，暂时无法关闭设置窗口。"
+  var preferences = @[
+    settingRow("shortcut", @[
       column(@[
-        text("登录 Windows 时启动拾光", key = "startup-label",
-          styles = style({"width": "full", "height": "20"})),
-        text("开机自动驻留托盘，不弹出设置窗口。", key = "startup-description",
-          styles = style({"width": "full", "height": "18"}))
-      ], key = "startup-labels", styles = style({"width": "full", "flex_grow": "1", "gap": "2"})),
+        lineText("区域截图快捷键", "heading", 22),
+        lineText("按下当前组合键，即可开始框选。", "description"),
+        row(entry, key = "caps", styles = style({"width": "full", "height": "32",
+          "gap": "4", "align": "center"}))
+      ], key = "shortcut-labels", styles = style({"width": "full", "gap": "3",
+        "flex_grow": "1", "flex_shrink": "1"})),
+      leaf.button(changeLabel, onClick = toggleRecording, key = "change",
+        styles = style({"width": (if changeLabel == "更改": "54" else: "78"), "height": "34"}))
+    ], 80)
+  ]
+  if status.len > 0:
+    preferences.add(detailText("ⓘ  " & status, "feedback"))
+  preferences.add(@[
+    standard.separator(key = "general-divider"),
+    settingRow("startup-row", @[
+      column(@[
+        lineText("登录 Windows 时启动拾光", "startup-label", 22),
+        lineText("开机自动驻留托盘，不弹出设置窗口。", "startup-description")
+      ], key = "startup-labels", styles = style({"width": "full", "flex_grow": "1",
+        "flex_shrink": "1", "gap": "2"})),
       leaf.switch("登录 Windows 时启动拾光", checked = startup == 1, key = "startup",
         disabled = startup > 1, onChange = onStartup,
         styles = style({"width": "44", "height": "28"}))
-    ], key = "startup-row", styles = style({"width": "full", "height": "40", "gap": "12",
-      "justify": "between", "align": "center"}))
-  ] & startupFeedback, gap = "10")
-  let trayNote = if trayReady: "关闭设置窗口后，拾光仍在托盘待命。"
-    else: "通知区域图标不可用，暂时无法关闭设置窗口。"
+    ], 50)
+  ])
+  if startupError or startup > 1:
+    preferences.add(detailText((if startupError: "无法更新启动项。当前：" else: "") &
+      startupStatus, "startup-status"))
   @[
-    column(@[
-      text("常规", key = "general", styles = style({"width": "full", "height": "28"})),
-      text("管理截图快捷键与 Windows 登录启动设置。", key = "general-subtitle",
-        styles = style({"width": "full", "height": "18"}))
-    ], key = "general-header", styles = style({"width": "full", "gap": "2"})),
-    generalCard,
-    column(@[], key = "general-spacer", styles = style({"width": "full", "height": "full", "flex_grow": "1"})),
-    text(trayNote, key = "general-tip",
-      styles = style({"width": "full", "height": "24"}))
+    lineText("常规", "general", 32),
+    section("general-settings", preferences, "16"),
+    lineText(trayNote, "general-tip", 26)
   ]
 
 proc updatePage(update: UpdateUi): seq[Node] =
@@ -241,8 +262,7 @@ proc updatePage(update: UpdateUi): seq[Node] =
   let waiting = snapshot.phase == upReady and snapshot.installReady
   let (status, detail) = case snapshot.phase
     of upIdle:
-      ((if snapshot.settings.lastCheck == 0: "等待自动检查" else: "已是最新版本"),
-       (if snapshot.settings.lastCheck == 0: "每天自动检查一次更新通道。" else: ""))
+      ((if snapshot.result == rrUpToDate: "已是最新版本" else: "手动更新"), "")
     of upChecking:
       ("正在检查更新",
        (if snapshot.autoInstall: "会接着下载并验证；取消只停止自动重启。" else: ""))
@@ -271,23 +291,12 @@ proc updatePage(update: UpdateUi): seq[Node] =
   if detail.len > 0 and resultText.len == 0: infoParts.add(detail)
   if snapshot.candidate.isSome: infoParts.add(buildLabel(snapshot.candidate.get))
   let infoText = infoParts.join("  ·  ")
-  var statusRow = @[text(status, key = "update-status",
-    styles = style({"width": "full", "flex_grow": "1", "height": "22"}))]
-  if snapshot.phase in {upChecking, upDownloading}:
-    # The service reports only check/transfer phase, not downloaded bytes.
-    statusRow.add(ui(NodeKind.spinner, key = "update-progress",
-      styles = style({"width": "104", "height": "10"})))
-  var state: seq[Node] = @[row(statusRow, key = "update-state-status",
-    styles = style({"width": "full", "height": "22", "gap": "12", "justify": "between",
-      "align": "center"}))]
-  if infoText.len > 0:
-    state.add(text(infoText, key = "update-candidate",
-      styles = style({"width": "full", "height": "18"})))
   var actions: seq[Node]
   if not restarting:
-    actions.add(leaf.button("检查并安装更新", key = "update-check",
-      onClick = proc(e: Event) = update.send(uaCheck),
-      styles = style({"width": "128", "height": "32"})))
+    if not snapshot.autoInstall:
+      actions.add(leaf.button("检查并安装更新", key = "update-check",
+        onClick = proc(e: Event) = update.send(uaCheck),
+        styles = style({"width": "128", "height": "32"})))
     case snapshot.phase
     of upAvailable:
       if not snapshot.autoInstall:
@@ -308,30 +317,42 @@ proc updatePage(update: UpdateUi): seq[Node] =
       actions.add(leaf.button("取消自动安装", key = "update-cancel",
         onClick = proc(e: Event) = update.send(uaCancelAutoInstall),
         styles = style({"width": "104", "height": "32"})))
-  if actions.len > 0:
-    # The hint stays beside the buttons, so a long candidate or result line never
-    # competes with them for width.
-    var actionRow = @[text("找到新版本后空闲自动重启", key = "update-hint",
-      styles = style({"width": "full", "flex_grow": "1", "height": "18"}))]
-    actionRow.add(actions)
-    state.add(row(actionRow, key = "update-actions", styles = style({"width": "full",
-      "height": "32", "gap": "8", "justify": "start", "align": "center"})))
+  let idle = snapshot.phase == upIdle
+  var state: seq[Node]
+  let statusLine = lineText(status, "update-status", 22, grow = true)
+  if actions.len <= 1:
+    state.add(settingRow("update-state-status", @[statusLine] & actions, 36))
+  else:
+    state.add(statusLine)
+    state.add(row(actions, key = "update-actions", styles = style({"width": "full",
+      "height": "34", "gap": "8", "justify": "end", "align": "center"})))
+  if snapshot.phase in {upIdle, upCheckFailed}:
+    state.add(lineText("如有新版本，拾光将在空闲时自动重启。", "update-hint"))
+  if snapshot.phase in {upChecking, upDownloading}:
+    # The service reports the stage without a byte count.
+    state.add(ui(NodeKind.spinner, key = "update-progress",
+      styles = style({"width": "full", "height": "8"})))
+  if infoText.len > 0 and not (idle and snapshot.candidate.isNone and resultText.len == 0):
+    state.add(detailText(infoText, "update-candidate"))
+  state.add(lineText("最近检查：" & lastCheckLabel(snapshot.settings.lastCheck), "last-check"))
+  if update.feedback.len > 0:
+    state.add(detailText("ⓘ  " & update.feedback, "update-feedback"))
   let switchStyle = style({"width": "44", "height": "28"})
   @[
     row(@[
-      text("软件更新", key = "software-update", styles = style({"width": "108", "height": "28"})),
+      text("软件更新", key = "software-update", styles = style({"width": "102", "height": "32"})),
       text("当前版本 " & buildLabel(snapshot.installed), key = "installed-version",
-        styles = style({"width": "full", "flex_grow": "1", "height": "20"}))
-    ], key = "update-header", styles = style({"width": "full", "height": "28", "gap": "12",
+        styles = style({"width": "full", "flex_grow": "1", "flex_shrink": "1", "height": "32"}))
+    ], key = "update-header", styles = style({"width": "full", "height": "32", "gap": "10",
       "justify": "between", "align": "center"})),
-    settingsCard("update-settings", @[
+    section("update-settings", @[
       row(@[
         text("更新通道", key = "channel-label", styles = style({"width": "full", "flex_grow": "1", "height": "22"})),
         standard.select(standard.selectTrigger(disabled = restarting, key = "update-channel-trigger"),
           standard.selectContent(@[standard.selectItem("stable", "正式版"),
             standard.selectItem("test", "测试版")]),
           value = (if snapshot.settings.channel == ucTest: "test" else: "stable"),
-          open = update.channelOpen, key = "update-channel", label = "更新通道", width = 148,
+          open = update.channelOpen, key = "update-channel", label = "更新通道", width = 120,
           onOpenChange = update.onChannelOpen,
           onChange = proc(e: Event) =
             case e.value
@@ -340,28 +361,25 @@ proc updatePage(update: UpdateUi): seq[Node] =
             of "test":
               if snapshot.settings.channel != ucTest: update.send(uaTest)
             else: discard)
-      ], key = "channel-row", styles = style({"width": "full", "height": "36", "gap": "12",
+      ], key = "channel-row", styles = style({"width": "full", "height": "48", "gap": "12",
         "justify": "between", "align": "center"})),
       standard.separator(key = "channel-divider"),
       row(@[
         column(@[
           text("自动下载更新", key = "auto-download-label",
             styles = style({"width": "full", "height": "20"})),
-          text("每天检查一次，后台下载完成后由你决定何时重启", key = "auto-download-description",
+          text("每天检查一次，下载后由你决定何时重启。", key = "auto-download-description",
             styles = style({"width": "full", "height": "18"}))
         ], key = "auto-download-labels", styles = style({"width": "full", "flex_grow": "1", "gap": "2"})),
         leaf.switch("自动下载更新", checked = snapshot.settings.autoDownload, key = "auto-download",
           disabled = restarting, onChange = proc(e: Event) =
             update.send(if e.checked: uaAutoOn else: uaAutoOff), styles = switchStyle)
-      ], key = "auto-download-row", styles = style({"width": "full", "height": "36", "gap": "12",
+      ], key = "auto-download-row", styles = style({"width": "full", "height": "52", "gap": "12",
         "justify": "between", "align": "center"}))
-    ], gap = "12"),
-    settingsCard("update-state-card", state, gap = "4"),
-    text("最近检查：" & lastCheckLabel(snapshot.settings.lastCheck), key = "last-check",
-      styles = style({"width": "full", "height": "18"}))
-  ] & (if update.feedback.len == 0: @[] else: @[
-    text("ⓘ  " & update.feedback, key = "update-feedback",
-      styles = style({"width": "full", "height": "20"}))])
+    ], gap = "16"),
+    standard.separator(key = "auto-download-divider"),
+    section("update-state", state, gap = "4")
+  ]
 
 proc send(transfer: TransferUi, action: TransferAction) =
   if transfer.onAction != nil: transfer.onAction(action)
@@ -372,116 +390,143 @@ proc clicked(transfer: TransferUi, action: TransferAction): Callback =
   result = proc(e: Event) =
     if handler != nil: handler(action)
 
+proc sharingPower(transfer: TransferUi, key: string): Node =
+  let s = transfer.state
+  if s.stopPending:
+    return leaf.button("重试保存关闭", key = key,
+      onClick = transfer.clicked(TransferAction(kind: taPowerOff)),
+      styles = style({"width": "104", "height": "32"}))
+  leaf.switch("共享", checked = s.on, key = key, disabled = not s.loaded,
+    onChange = proc(e: Event) =
+      transfer.send(TransferAction(kind: (if e.checked: taPowerOn else: taPowerOff))),
+    styles = style({"width": "66", "height": "32"}))
+
+proc pinLines(pin: string): string =
+  let grouped = pinGroups(pin)
+  if isHex64(pin): grouped[0 ..< 35] & "\n" & grouped[36 .. ^1]
+  else: grouped
+
+proc pairingInput(value, key, placeholder: string, resetToken: uint64, onChange: Callback): Node =
+  # A fill child on the horizontal axis keeps the EDIT's text width out of
+  # the vertical scroll area's preferred width. The native EDIT scrolls its own text.
+  row(@[standard.input(value, onChange = onChange, key = key,
+    placeholder = placeholder, resetToken = resetToken)],
+    key = key & "-row", styles = style({"width": "full", "height": "36"}))
+
 proc transferDevicesPage(transfer: TransferUi): seq[Node] =
   let s = transfer.state
   let modeVal = if transfer.pairMode in ["lan", "direct", "relay"]: transfer.pairMode else: "lan"
-  let powerLabel = if s.stopPending: "重试保存关闭" elif s.on: "关闭共享" else: "开启共享"
-  let powerAction = if s.on or s.stopPending: taPowerOff else: taPowerOn
   var scrollItems: seq[Node] = @[]
 
-  if transfer.feedback.len > 0:
-    scrollItems.add(text("ⓘ  " & transfer.feedback, key = "devices-feedback",
-      styles = style({"width": "full", "height": "20"})))
+  let step = if s.on: transfer.pairStep else: psDevices
+  for (message, key) in [(s.warning, "devices-warning"), (s.notice, "devices-notice")]:
+    if message.len > 0: scrollItems.add(detailText("ⓘ  " & message, key))
 
-  let localPinText = if s.pin.len > 0: pinGroups(s.pin) else: "正在初始化本机指纹…"
-  let localAddrText = if s.addresses.len > 0: "本机地址：" & s.addresses.join(" / ")
-    else: "当前无可用本机局域网地址"
-  scrollItems.add(settingsCard("devices-local-card", @[
-    row(@[
-      text("本机设备指纹", key = "devices-local-heading",
-        styles = style({"width": "full", "flex_grow": "1", "height": "20"})),
-      leaf.button("复制指纹", key = "devices-copy-pin",
-        onClick = transfer.clicked(TransferAction(kind: taCopyPin)),
-        styles = style({"width": "84", "height": "30"}))
-    ], key = "devices-local-head", styles = style({"width": "full", "height": "30",
-      "gap": "8", "justify": "between", "align": "center"})),
-    text(localPinText, key = "devices-local-pin", styles = style({"width": "full", "height": "20"})),
-    text(localAddrText, key = "devices-local-addr", styles = style({"width": "full", "height": "18"}))
-  ], gap = "6"))
+  if step == psDevices:
+    let localPinText = if s.pin.len > 0: pinLines(s.pin) else: "正在初始化本机指纹…"
+    let localAddrText = if not s.loaded: "共享状态不可用"
+      elif s.stopPending: "网络已停止 · 关闭尚未保存"
+      elif not s.on: "共享未开启"
+      elif s.addresses.len > 0: "本机地址：" & s.addresses.join(" / ")
+      else: "当前无可用本机局域网地址"
+    scrollItems.add(section("devices-local-card", @[
+      row(@[
+        text("本机设备指纹", key = "devices-local-heading",
+          styles = style({"width": "full", "flex_grow": "1", "height": "20"})),
+        leaf.button("复制指纹", key = "devices-copy-pin", disabled = not isHex64(s.pin),
+          onClick = transfer.clicked(TransferAction(kind: taCopyPin)),
+          styles = style({"width": "84", "height": "30"}))
+      ], key = "devices-local-head", styles = style({"width": "full", "height": "30",
+        "gap": "8", "justify": "between", "align": "center"})),
+      lineText(localPinText, "devices-local-pin", 42),
+      detailText(localAddrText, "devices-local-addr")
+    ], gap = "6"))
 
-  var peerNodes: seq[Node] = @[
-    text("已批准设备（" & $s.peers.len & " 台）", key = "devices-peers-heading",
-      styles = style({"width": "full", "height": "20"}))
-  ]
-  if s.peers.len == 0:
-    peerNodes.add(text("尚未批准任何设备，不会发送文件。", key = "devices-peers-empty",
-      styles = style({"width": "full", "height": "18"})))
-  else:
-    for idx, p in s.peers:
-      let peerPin = p.pin
-      let peerLabel = modeLabel(p.mode) & " · " &
-        (if p.address.len > 0: p.address else: "等待对端连入") & " · " &
-        (if p.keyed: "有密钥" else: "仅指纹")
-      let peerStatus = if p.status.strip().len > 0: p.status.strip() else: "等待同步"
-      let asking = transfer.pendingRevokePin == peerPin
-      var peerRowBtns: seq[Node] = @[]
-      if asking:
-        peerRowBtns.add(leaf.button("确认撤销", key = "peer-confirm-revoke-" & $idx,
-          onClick = transfer.clicked(TransferAction(kind: taConfirmRevokePeer, arg1: peerPin)),
-          styles = style({"width": "78", "height": "28"})))
-        peerRowBtns.add(leaf.button("暂不撤销", key = "peer-cancel-revoke-" & $idx,
-          onClick = transfer.clicked(TransferAction(kind: taDismissRevokePeer)),
-          styles = style({"width": "78", "height": "28"})))
-      else:
-        peerRowBtns.add(leaf.button("撤销", key = "peer-revoke-" & $idx,
-          onClick = transfer.clicked(TransferAction(kind: taAskRevokePeer, arg1: peerPin)),
-          styles = style({"width": "64", "height": "28"})))
-      peerNodes.add(row(@[
-        column(@[
-          text(peerLabel, key = "peer-meta-" & $idx, styles = style({"width": "full", "height": "18"})),
-          text(shortPin(peerPin) & " · " & peerStatus, key = "peer-status-" & $idx,
-            styles = style({"width": "full", "height": "18"}))
-        ], key = "peer-info-" & $idx, styles = style({"width": "full", "flex_grow": "1", "gap": "2"}))
-      ] & peerRowBtns, key = "peer-row-" & $idx, styles = style({"width": "full", "height": "38",
-        "gap": "6", "justify": "between", "align": "center"})))
-  scrollItems.add(settingsCard("devices-peers-card", peerNodes, gap = "8"))
-
-  if s.on:
-    var pairNodes: seq[Node] = @[
-      text("添加或更新设备", key = "devices-pair-heading",
-        styles = style({"width": "full", "height": "20"}))
+    scrollItems.add(standard.separator(key = "devices-local-divider"))
+    var peerNodes = @[
+      settingRow("devices-peers-head", @[
+        lineText("已批准设备（" & $s.peers.len & " 台）", "devices-peers-heading", grow = true),
+        leaf.button("添加设备", key = "devices-add", disabled = not s.on or s.stopPending,
+          onClick = transfer.clicked(TransferAction(kind: taAddDevice)),
+          styles = style({"width": "102", "height": "34"}))
+      ], 36),
+      standard.separator(key = "devices-peers-divider")
     ]
+    if s.peers.len == 0:
+      peerNodes.add(lineText((if s.on: "尚未批准任何设备，不会发送文件。"
+        else: "开启共享后，即可添加设备。"), "devices-peers-empty"))
+    else:
+      for idx, p in s.peers:
+        let peerPin = p.pin
+        let peerLabel = modeLabel(p.mode) & " · " &
+          (if p.address.len > 0: p.address else: "等待对端连入") & " · " &
+          (if p.keyed: "有密钥" else: "仅指纹")
+        let peerStatus = if p.status.strip().len > 0: p.status.strip() else: "等待同步"
+        let asking = transfer.pendingRevokePin == peerPin
+        var peerRowBtns: seq[Node] = @[]
+        if asking:
+          peerRowBtns.add(leaf.button("确认撤销", key = "peer-confirm-revoke-" & $idx,
+            onClick = transfer.clicked(TransferAction(kind: taConfirmRevokePeer, arg1: peerPin)),
+            styles = style({"width": "78", "height": "28"})))
+          peerRowBtns.add(leaf.button("暂不撤销", key = "peer-cancel-revoke-" & $idx,
+            onClick = transfer.clicked(TransferAction(kind: taDismissRevokePeer)),
+            styles = style({"width": "78", "height": "28"})))
+        else:
+          peerRowBtns.add(leaf.button("撤销", key = "peer-revoke-" & $idx,
+            onClick = transfer.clicked(TransferAction(kind: taAskRevokePeer, arg1: peerPin)),
+            styles = style({"width": "64", "height": "28"})))
+        if idx > 0: peerNodes.add(standard.separator(key = "peer-rule-" & $idx))
+        peerNodes.add(row(@[
+          column(@[
+            text(peerLabel, key = "peer-meta-" & $idx, styles = style({"width": "full", "height": "18"})),
+            text(shortPin(peerPin) & " · " & peerStatus, key = "peer-status-" & $idx,
+              styles = style({"width": "full", "height": "18"}))
+          ], key = "peer-info-" & $idx, styles = style({"width": "full", "flex_grow": "1", "gap": "2"}))
+        ] & peerRowBtns, key = "peer-row-" & $idx, styles = style({"width": "full", "height": "38",
+          "gap": "6", "justify": "between", "align": "center"})))
+        if asking:
+          peerNodes.add(detailText("撤销后，此设备需要重新核对并批准才能传输。",
+            "peer-revoke-note-" & $idx))
+    scrollItems.add(section("devices-peers-card", peerNodes, gap = "8"))
+
+  elif step == psChoose:
+    scrollItems.add(settingRow("devices-choice", @[
+      lineText("附近的设备（可选）", "devices-pair-heading", 22, grow = true),
+      leaf.button("手工添加", key = "devices-manual",
+        onClick = transfer.clicked(TransferAction(kind: taManualDevice)),
+        styles = style({"width": "96", "height": "34"}))
+    ], 34))
     if s.found.len == 0:
-      pairNodes.add(text("附近局域网设备：暂未发现", key = "devices-found-empty",
-        styles = style({"width": "full", "height": "18"})))
+      scrollItems.add(lineText("暂未发现附近的局域网设备。", "devices-found-empty"))
     else:
       for idx, f in s.found:
-        let fPin = f.pin
-        let fAddr = f.address
-        pairNodes.add(row(@[
-          text(fAddr & " · " & shortPin(fPin), key = "found-label-" & $idx,
-            styles = style({"width": "full", "flex_grow": "1", "height": "20"})),
+        scrollItems.add(settingRow("found-row-" & $idx, @[
+          lineText(f.address & " · " & shortPin(f.pin), "found-label-" & $idx, grow = true),
           leaf.button("填入", key = "found-fill-" & $idx,
-            onClick = transfer.clicked(TransferAction(kind: taSelectFound, arg1: fPin, arg2: fAddr)),
-            styles = style({"width": "64", "height": "28"}))
-        ], key = "found-row-" & $idx, styles = style({"width": "full", "height": "28",
-          "gap": "8", "justify": "between", "align": "center"})))
-
-    pairNodes.add(row(@[
-      text("连接方式", key = "pair-mode-label", styles = style({"width": "full", "flex_grow": "1", "height": "22"})),
-      standard.select(standard.selectTrigger(key = "pair-mode-trigger"),
-        standard.selectContent(@[
-          standard.selectItem("lan", "同一局域网"),
-          standard.selectItem("direct", "公网直连"),
-          standard.selectItem("relay", "自建中继")
-        ]),
-        value = modeVal, open = transfer.pairModeOpen, key = "pair-mode",
-        label = "连接方式", width = 148,
-        onOpenChange = proc(e: Event) = transfer.send(TransferAction(kind: taModeOpen, flag: e.open)),
-        onChange = proc(e: Event) = transfer.send(TransferAction(kind: taModeChange, arg1: e.value)))
-    ], key = "pair-mode-row", styles = style({"width": "full", "height": "36", "gap": "12",
-      "justify": "between", "align": "center"})))
-
-    pairNodes.add(standard.input(transfer.pairAddr,
-      onChange = proc(e: Event) = transfer.send(TransferAction(kind: taEditAddr, arg1: e.value)),
-      key = "pair-addr", placeholder = "对端或中继地址（IP:端口，公网被连方可留空）",
-      resetToken = transfer.pairResetToken))
-    pairNodes.add(standard.input(transfer.pairPin,
-      onChange = proc(e: Event) = transfer.send(TransferAction(kind: taEditPin, arg1: e.value)),
-      key = "pair-pin", placeholder = "对方 64 位小写十六进制指纹",
-      resetToken = transfer.pairResetToken))
-    pairNodes.add(text(pinGroups(transfer.pairPin.strip()), key = "pair-pin-preview",
-      styles = style({"width": "full", "height": "20"})))
+            onClick = transfer.clicked(TransferAction(kind: taSelectFound, arg1: f.pin, arg2: f.address)),
+            styles = style({"width": "64", "height": "30"}))
+        ], 34))
+  else:
+    var pairNodes = @[lineText("连接方式", "pair-mode-label", 22)]
+    var modes: seq[Node]
+    for mode in ["lan", "direct", "relay"]:
+      let selected = mode == modeVal
+      modes.add(leaf.button((if selected: "✓  " else: "") & modeLabel(mode),
+        key = "pair-mode-" & mode, disabled = selected,
+        onClick = transfer.clicked(TransferAction(kind: taModeChange, arg1: mode)),
+        styles = style({"width": "116", "height": "34"})))
+    pairNodes.add(row(modes, key = "pair-mode-row", styles = style({"width": "full",
+      "height": "34", "gap": "8"})))
+    pairNodes.add(lineText("地址（IP:端口，公网被连方可留空）", "pair-addr-label"))
+    pairNodes.add(pairingInput(transfer.pairAddr, "pair-addr", "对端或中继地址",
+      transfer.pairResetToken,
+      proc(e: Event) = transfer.send(TransferAction(kind: taEditAddr, arg1: e.value))))
+    pairNodes.add(lineText("对方设备指纹", "pair-pin-label"))
+    pairNodes.add(pairingInput(transfer.pairPin, "pair-pin", "对方 64 位小写十六进制指纹",
+      transfer.pairResetToken,
+      proc(e: Event) = transfer.send(TransferAction(kind: taEditPin, arg1: e.value))))
+    pairNodes.add(lineText(pinLines(transfer.pairPin.strip()), "pair-pin-preview",
+      if isHex64(transfer.pairPin.strip()): 42 else: 20))
     pairNodes.add(standard.checkbox("我已在对方设备上核对完整 64 位指纹",
       checked = transfer.pairVerified, key = "pair-verified",
       onChange = proc(e: Event) = transfer.send(TransferAction(kind: taToggleVerify, flag: e.checked))))
@@ -509,182 +554,222 @@ proc transferDevicesPage(transfer: TransferUi): seq[Node] =
           styles = style({"width": "96", "height": "32"}))
       ], key = "pair-relay-row", styles = style({"width": "full", "height": "32", "gap": "8", "align": "center"})))
       if transfer.pairPermit.len > 0:
-        pairNodes.add(text("中继准入值：" & transfer.pairPermit, key = "pair-permit-value",
-          styles = style({"width": "full", "height": "20"})))
+        pairNodes.add(detailText("中继准入值：" & transfer.pairPermit, "pair-permit-value"))
 
-    pairNodes.add(leaf.button("批准此设备", key = "pair-approve",
+    pairNodes.add(leaf.button("批准此设备", key = "pair-approve", disabled = not transfer.pairVerified,
       onClick = transfer.clicked(TransferAction(kind: taApprovePeer)),
       styles = style({"width": "116", "height": "34"})))
 
-    scrollItems.add(settingsCard("devices-pair-card", pairNodes, gap = "8"))
+    scrollItems.add(section("devices-pair-card", pairNodes, gap = "8"))
 
+  let backLabel = case step
+    of psDevices: "‹ 传输记录"
+    of psChoose: "‹ 我的设备"
+    of psDetails: "‹ 上一步"
+  let backAction = case step
+    of psDevices: taCloseDevices
+    of psChoose: taBackToDevices
+    of psDetails: taAddDevice
   @[
-    row(@[
-      leaf.button("‹ 传输", key = "devices-back",
-        onClick = transfer.clicked(TransferAction(kind: taCloseDevices)),
-        styles = style({"width": "72", "height": "30"})),
-      text("我的设备", key = "devices-title",
-        styles = style({"width": "full", "flex_grow": "1", "height": "28"})),
-      leaf.button(powerLabel, key = "devices-power",
-        onClick = transfer.clicked(TransferAction(kind: powerAction)),
-        styles = style({"width": "92", "height": "32"}))
-    ], key = "devices-header", styles = style({"width": "full", "height": "32", "gap": "10",
-      "justify": "between", "align": "center"})),
-    standard.scrollArea(
-      standard.scrollAreaContent(scrollItems, key = "devices-scroll-content"),
-      height = 290.0, key = "devices-scroll")
-  ]
+    settingRow("devices-header", @[
+      leaf.button(backLabel, key = "devices-back",
+        onClick = transfer.clicked(TransferAction(kind: backAction)),
+        styles = style({"width": (if step == psDevices: "88" else: "76"), "height": "34"})),
+      lineText((if step == psDevices: "我的设备" else: "添加设备"), "devices-title", 32, grow = true)
+    ] & (if step == psDevices: @[transfer.sharingPower("devices-power")] else: @[]), 34)
+  ] & (if transfer.feedback.len > 0: @[detailText("ⓘ  " & transfer.feedback, "devices-feedback")] else: @[]) &
+    @[settingsScroll("devices-scroll-" & $step, scrollItems)]
 
 proc fileBadge(entry: FeedEntry): Node =
   let ext = entry.name.toLowerAscii().rsplit('.', 1)[^1]
   let label = case ext
     of "png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "heif":
       if not entry.isOutgoing and isHex64(entry.inbox.id): "收件图片:" & entry.inbox.id
-      else: "图片"
-    of "mp4", "mov", "mkv", "avi", "webm": "视频"
-    of "pdf", "doc", "docx", "txt", "md", "xlsx": "文档"
-    else: "文件"
+      else: "IMG"
+    of "zip", "7z", "rar", "tar", "gz", "xz", "bz2": "ZIP"
+    of "pdf": "PDF"
+    of "doc", "docx", "txt", "md", "rtf", "odt": "DOC"
+    of "xlsx", "xls", "csv", "ods": "XLS"
+    of "ppt", "pptx", "odp": "PPT"
+    of "mp4", "mov", "mkv", "avi", "webm": "MOV"
+    of "wav", "mp3", "m4a", "flac", "ogg": "AUD"
+    else: "FILE"
   let badge = standard.badge(label, key = "file-icon-" & entry.key)
   ui(NodeKind.tag, key = badge.key, text = label, attributes = badge.attributes,
-    styles = style({"width": "44", "height": "36"}))
+    styles = style({"width": "36", "height": "36"}))
+
+proc feedCaption(name, device, status: string): string =
+  # A single native button carries all three readable fields.
+  name.replace("\t", " ").replace("\r", " ").replace("\n", " ") & "\t" &
+    device.replace("\t", " ").replace("\r", " ").replace("\n", " ") & "\t" & status
+
+proc transferDetail(transfer: TransferUi, feed: seq[FeedEntry], alerts: seq[Node]): seq[Node] =
+  let s = transfer.state
+  let sharing = s.loaded and s.on and not s.stopPending
+  result = @[settingRow("transfer-detail-header", @[
+    leaf.button("‹ 传输记录", key = "transfer-detail-back",
+      onClick = transfer.clicked(TransferAction(kind: taCloseDetails)),
+      styles = style({"width": "88", "height": "32"})),
+    lineText("传输详情", "transfer-detail-title", 30, grow = true)
+  ], 32)]
+  var content = alerts
+  for entry in feed:
+    if entry.key != transfer.detailKey: continue
+    let size = if entry.isOutgoing: entry.outgoing.total else: entry.inbox.size
+    let stamp = if formatClock(entry.created).len > 0:
+      fromUnix(entry.created).local.format("yyyy-MM-dd HH:mm") else: "时间未知"
+    let fullName = detailText(entry.name, "transfer-detail-name", grow = true)
+    # Wrapping is unconditional here, including an unbroken filename.
+    content.add(section("transfer-detail-file", @[
+      row(@[fileBadge(entry), fullName], key = "transfer-detail-file-head",
+        styles = style({"width": "full", "gap": "10", "align": "center"})),
+      lineText(stamp & "  ·  " & formatBytes(size), "transfer-detail-meta"),
+      standard.separator(key = "transfer-detail-divider")
+    ], gap = "6"))
+    if not entry.isOutgoing:
+      let item = entry.inbox
+      let saved = item.id in transfer.savedInbox
+      content.add(settingRow("transfer-receipt", @[
+        lineText("来自 " & senderLabel(item, transfer.state.peers) &
+          (if saved: "  ·  已保存" else: "  ·  已接收"), "transfer-receipt-sender", grow = true),
+        leaf.button((if saved: "另存…" else: "保存…"), key = "transfer-detail-save",
+          onClick = transfer.clicked(TransferAction(kind: taExportInbox, arg1: item.id)),
+          styles = style({"width": "72", "height": "32"}))
+      ], 36))
+    else:
+      content.add(lineText("发送去向", "dest-heading"))
+      for target in entry.outgoing.rows:
+        let rowKey = target.id & ":" & target.pin
+        let confirming = target.cancelable and transfer.pendingCancelKey == target.id & "\0" & target.pin
+        var actions: seq[Node]
+        if confirming:
+          actions.add(leaf.button("确认停止", key = "dest-confirm-" & rowKey,
+            onClick = transfer.clicked(TransferAction(kind: taConfirmCancelDelivery, arg1: target.id, arg2: target.pin)),
+            styles = style({"width": "76", "height": "30"})))
+          actions.add(leaf.button("暂不停止", key = "dest-keep-" & rowKey,
+            onClick = transfer.clicked(TransferAction(kind: taDismissCancelDelivery)),
+            styles = style({"width": "76", "height": "30"})))
+        elif target.cancelable:
+          if sharing:
+            if target.retryable:
+              actions.add(leaf.button("重试", key = "dest-retry-" & rowKey,
+                onClick = transfer.clicked(TransferAction(kind: taRetryDelivery, arg1: target.id, arg2: target.pin)),
+                styles = style({"width": "58", "height": "30"})))
+            if target.status != "unavailable":
+              let paused = target.status == "paused"
+              actions.add(leaf.button((if paused: "继续" else: "暂停"), key = "dest-pause-" & rowKey,
+                onClick = transfer.clicked(TransferAction(kind: (if paused: taResumeDelivery else: taPauseDelivery),
+                  arg1: target.id, arg2: target.pin)),
+                styles = style({"width": "58", "height": "30"})))
+          elif s.stopPending:
+            actions.add(transfer.sharingPower("dest-power-" & rowKey))
+          else:
+            actions.add(leaf.button("开启共享", key = "dest-power-" & rowKey, disabled = not s.loaded,
+              onClick = transfer.clicked(TransferAction(kind: taPowerOn)),
+              styles = style({"width": "76", "height": "30"})))
+          actions.add(leaf.button("停止", key = "dest-stop-" & rowKey,
+            onClick = transfer.clicked(TransferAction(kind: taAskCancelDelivery, arg1: target.id, arg2: target.pin)),
+            styles = style({"width": "58", "height": "30"})))
+        let status = if not sharing and target.status in ["sending", "waiting"]: "共享未开启"
+          elif not sharing and target.status == "confirming": "待对方确认"
+          else: rowDetail(target)
+        content.add(settingRow("dest-row-" & rowKey, @[
+          column(@[
+            lineText(target.device, "dest-device-" & rowKey),
+            lineText(status, "dest-detail-" & rowKey)
+          ], key = "dest-info-" & rowKey, styles = style({"width": "full", "flex_grow": "1",
+            "flex_shrink": "1"}))
+        ] & actions, 44))
+        let pct = progressPercent(target.sent, target.total)
+        if sharing and pct >= 0 and target.status in ["sending", "confirming", "paused"]:
+          content.add(standard.progress(pct, key = "dest-prog-" & rowKey))
+        if confirming:
+          content.add(detailText("仅停止向「" & target.device & "」发送。对方已收到的文件会保留。",
+            "dest-confirm-note-" & rowKey))
+    result.add(settingsScroll("transfer-details-" & entry.key, content))
+    return
+  content.add(lineText("这条传输记录已过期。", "transfer-detail-missing"))
+  result.add(settingsScroll("transfer-details-missing", content))
 
 proc transferPage(transfer: TransferUi): seq[Node] =
-  if transfer.showDevices:
-    return transferDevicesPage(transfer)
+  if transfer.showDevices: return transferDevicesPage(transfer)
   let s = transfer.state
-  let fact = connectionFact(s)
-  var statusChildren: seq[Node] = @[
-    text("●  " & fact, key = "transfer-status",
-      styles = style({"width": "full", "flex_grow": "1", "height": "24"}))
-  ]
-  if s.loaded and not s.on:
-    statusChildren.add(leaf.button((if s.stopPending: "重试保存关闭" else: "开启共享"), key = "transfer-quick-on",
-      onClick = transfer.clicked(TransferAction(kind: (if s.stopPending: taPowerOff else: taPowerOn))),
-      styles = style({"width": "88", "height": "30"})))
-
-  var scrollItems: seq[Node] = @[]
-  var banners: seq[string] = @[]
-  if s.warning.len > 0: banners.add(s.warning)
-  if s.notice.len > 0: banners.add(s.notice)
-  if transfer.feedback.len > 0: banners.add(transfer.feedback)
-  if banners.len > 0:
-    scrollItems.add(text("ⓘ  " & banners.join(" · "), key = "transfer-notice",
-      styles = style({"width": "full", "height": "20"})))
+  var alerts: seq[Node]
+  for (message, key) in [(s.warning, "transfer-warning"), (s.notice, "transfer-notice"),
+      (transfer.feedback, "transfer-feedback")]:
+    if message.len > 0 and message != "已加入发送队列":
+      alerts.add(detailText("ⓘ  " & message, key))
 
   let feed = buildFeed(s)
-  if feed.len == 0:
-    let emptyTitle = if not s.loaded: "暂时无法读取传输记录" elif not s.on: "共享未开启" else: "暂无近期传输"
-    let emptyDesc =
-      if not s.on: "开启共享并完成双端配对后，截图或复制的文件会自动投递给已就绪设备。"
-      elif s.peers.len == 0: "请点右上角“我的设备”完成双端配对。"
-      else: "完成截图复制/另存或在资源管理器复制普通文件后，会在此按文件显示收发状态。"
-    scrollItems.add(settingsCard("transfer-empty", @[
-      text(emptyTitle, key = "transfer-empty-title", styles = style({"width": "full", "height": "22"})),
-      text(emptyDesc, key = "transfer-empty-desc", styles = style({"width": "full", "height": "20"}))
-    ], gap = "6"))
-  else:
-    let today = now().format("yyyy-MM-dd")
-    var lastDate = ""
-    for idx, entry in feed:
-      if entry.created > 0 and entry.created < 253402214400'i64:
-        let day = fromUnix(entry.created).local.format("yyyy-MM-dd")
-        if day != lastDate:
-          lastDate = day
-          scrollItems.add(text((if day == today: "今天" else: day), key = "transfer-date-" & day,
-            styles = style({"width": "full", "height": "20"})))
-      if not entry.isOutgoing:
-        let item = entry.inbox
-        let itemId = item.id
-        scrollItems.add(settingsCard("feed-in-" & $idx, @[
-          row(@[
-            fileBadge(entry),
-            column(@[
-              leaf.button(item.name, key = "feed-in-name-" & $idx,
-                onClick = transfer.clicked(TransferAction(kind: taExportInbox, arg1: itemId)), styles = style({"width": "full", "height": "20"})),
-              text(inboxSubtitle(item), key = "feed-in-sub-" & $idx, styles = style({"width": "full", "height": "18"}))
-            ], key = "feed-in-info-" & $idx, styles = style({"width": "full", "flex_grow": "1", "gap": "2"})),
-            leaf.button("保存…", key = "feed-in-export-" & $idx,
-              onClick = transfer.clicked(TransferAction(kind: taExportInbox, arg1: itemId)),
-              styles = style({"width": "72", "height": "30"}))
-          ], key = "feed-in-row-" & $idx, styles = style({"width": "full", "height": "40",
-            "gap": "10", "justify": "between", "align": "center"}))
-        ], gap = "6"))
-      else:
-        let group = entry.outgoing
-        let fileId = group.fileId
-        let expanded = transfer.expandedFileId == fileId
-        let active = activeProgressRow(group)
-        var cardChildren: seq[Node] = @[
-          row(@[
-            fileBadge(entry),
-            column(@[
-              leaf.button(group.name, key = "feed-out-name-" & $idx,
-                onClick = transfer.clicked(TransferAction(kind: taToggleDestinations, arg1: fileId)), styles = style({"width": "full", "height": "20"})),
-              text(outgoingSubtitle(group), key = "feed-out-sub-" & $idx, styles = style({"width": "full", "height": "18"}))
-            ], key = "feed-out-info-" & $idx, styles = style({"width": "full", "flex_grow": "1", "gap": "2"})),
-            leaf.button((if expanded: "收起去向" else: "查看去向 ›"), key = "feed-out-dest-" & $idx,
-              onClick = transfer.clicked(TransferAction(kind: taToggleDestinations, arg1: fileId)),
-              styles = style({"width": "92", "height": "30"}))
-          ], key = "feed-out-row-" & $idx, styles = style({"width": "full", "height": "40",
-            "gap": "10", "justify": "between", "align": "center"}))
-        ]
-        if active.hasRow:
-          let pct = progressPercent(active.row.sent, active.row.total)
-          if pct >= 0:
-            cardChildren.add(standard.progress(pct, key = "feed-out-progress-" & $idx))
-        if expanded:
-          cardChildren.add(standard.separator(key = "feed-out-sep-" & $idx))
-          cardChildren.add(text("发送去向", key = "dest-heading-" & $idx,
-            styles = style({"width": "full", "height": "20"})))
-          for rIdx, drow in group.rows:
-            let rowId = drow.id
-            let rowPin = drow.pin
-            let cancelKey = rowId & "\0" & rowPin
-            let confirmingStop = drow.cancelable and transfer.pendingCancelKey == cancelKey
-            var actionBtns: seq[Node] = @[]
-            if confirmingStop:
-              actionBtns.add(leaf.button("确认停止", key = "dest-confirm-" & $idx & "-" & $rIdx,
-                onClick = transfer.clicked(TransferAction(kind: taConfirmCancelDelivery, arg1: rowId, arg2: rowPin)),
-                styles = style({"width": "78", "height": "28"})))
-              actionBtns.add(leaf.button("暂不停止", key = "dest-keep-" & $idx & "-" & $rIdx,
-                onClick = transfer.clicked(TransferAction(kind: taDismissCancelDelivery)),
-                styles = style({"width": "78", "height": "28"})))
-            elif drow.cancelable:
-              actionBtns.add(leaf.button("停止", key = "dest-stop-" & $idx & "-" & $rIdx,
-                onClick = transfer.clicked(TransferAction(kind: taAskCancelDelivery, arg1: rowId, arg2: rowPin)),
-                styles = style({"width": "60", "height": "28"})))
-            cardChildren.add(row(@[
-              column(@[
-                text(drow.device, key = "dest-dev-" & $idx & "-" & $rIdx, styles = style({"width": "full", "height": "18"})),
-                text(rowDetail(drow), key = "dest-detail-" & $idx & "-" & $rIdx, styles = style({"width": "full", "height": "18"}))
-              ], key = "dest-info-" & $idx & "-" & $rIdx, styles = style({"width": "full", "flex_grow": "1", "gap": "2"}))
-            ] & actionBtns, key = "dest-row-" & $idx & "-" & $rIdx, styles = style({"width": "full", "height": "38",
-              "gap": "6", "justify": "between", "align": "center"})))
-            if drow.status in ["sending", "confirming"]:
-              let rPct = progressPercent(drow.sent, drow.total)
-              if rPct >= 0:
-                cardChildren.add(standard.progress(rPct, key = "dest-prog-" & $idx & "-" & $rIdx))
-            if confirmingStop:
-              cardChildren.add(text("仅停止向「" & drow.device & "」发送「" & drow.name & "」，不影响其他文件或设备，也无法撤回对方已收到的文件。",
-                key = "dest-confirm-note-" & $idx & "-" & $rIdx, styles = style({"width": "full", "height": "20"})))
-          cardChildren.add(text("停止发送不会撤回对方已收到的文件。", key = "dest-foot-" & $idx,
-            styles = style({"width": "full", "height": "18"})))
-        scrollItems.add(settingsCard("feed-out-" & $idx, cardChildren, gap = "6"))
+  if transfer.detailKey.len > 0: return transfer.transferDetail(feed, alerts)
 
-  @[
-    row(@[
-      text("传输", key = "transfer", styles = style({"width": "full", "flex_grow": "1", "height": "28"})),
-      leaf.button("我的设备 ›", key = "transfer-devices",
-        onClick = transfer.clicked(TransferAction(kind: taOpenDevices)),
-        styles = style({"width": "98", "height": "30"}))
-    ], key = "transfer-header", styles = style({"width": "full", "height": "30", "gap": "12",
-      "justify": "between", "align": "center"})),
-    row(statusChildren, key = "transfer-status-row", styles = style({"width": "full", "height": "30",
-      "gap": "10", "justify": "between", "align": "center"})),
-    standard.scrollArea(
-      standard.scrollAreaContent(scrollItems, key = "transfer-scroll-content"),
-      height = 250.0, key = "transfer-scroll")
-  ]
+  result = @[settingRow("transfer-header", @[
+    lineText("传输记录", "transfer", 32, grow = true),
+    transfer.sharingPower("transfer-power"),
+    leaf.button("我的设备", key = "transfer-devices",
+      onClick = transfer.clicked(TransferAction(kind: taOpenDevices)),
+      styles = style({"width": "86", "height": "32"}))
+  ], 32)]
+  let canAdd = s.loaded and s.on and s.peers.len == 0 and not s.stopPending
+  let addLink = standard.button("添加设备", key = "transfer-add", variant = standard.UiVariant.link)
+  let addDevice = ui(NodeKind.button, key = addLink.key, text = addLink.text,
+    attributes = addLink.attributes, onClick = transfer.clicked(TransferAction(kind: taAddDevice)),
+    styles = style({"width": "55", "height": "26"}))
+  let setup = row(@[
+    addDevice,
+    text("后，即可自动发送截图和文件。", key = "transfer-setup-hint",
+      styles = style({"width": "168", "height": "23"}))
+  ], key = "transfer-setup", styles = style({"width": "full", "height": "30",
+    "justify": "center", "align": "center"}))
+  if feed.len == 0:
+    result.add(alerts)
+    let copy = if canAdd: @[setup] else: @[
+      lineText((if s.on and not s.stopPending: "截图或复制的文件"
+        else: "开启共享后，截图或复制的文件"), "transfer-empty-desc", 23),
+      lineText("会自动发送给已就绪的设备。", "transfer-empty-desc-next", 23)
+    ]
+    let empty = if s.loaded: @[
+      lineText("设备互传", "transfer-illustration", 58),
+      column(copy, key = "transfer-empty-copy", styles = style({"width": "full", "height": "46",
+        "justify": "center", "align": "center"}))
+    ] else: @[lineText("暂时无法读取传输记录", "transfer-empty-title", 24)]
+    result.add(column(empty, key = "transfer-empty",
+      styles = style({"width": "full", "height": "1", "flex_grow": "1",
+        "gap": "12", "justify": "center", "align": "center"})))
+    return
+
+  var items = alerts
+  if canAdd: items.add(setup)
+  let today = now()
+  var lastDay = ""
+  for entry in feed:
+    let day = transferDay(entry.created, today)
+    if day != lastDay:
+      lastDay = day
+      items.add(settingRow("transfer-day-" & day, @[
+        text(day, key = "transfer-date-" & day, styles = style({"width": (if day.len == 10: "74"
+          elif day == "日期未知": "58" else: "36"),
+          "height": "24"})),
+        standard.separator(key = "transfer-divider-" & day)
+      ], 25))
+    let saved = not entry.isOutgoing and entry.inbox.id in transfer.savedInbox
+    let quick = not entry.isOutgoing and not saved
+    let dev = if not entry.isOutgoing: "↙  " & senderLabel(entry.inbox, s.peers)
+      elif entry.outgoing.rows.len == 1: "↗  " & entry.outgoing.rows[0].device
+      else: "↗  " & $entry.outgoing.rows.len & " 台设备"
+    let status = if entry.isOutgoing: historyStatus(entry.outgoing, s.on)
+      elif saved: "已保存" else: "已接收"
+    let detail = leaf.button(feedCaption(entry.name, dev, status), key = "feed-open-" & entry.key,
+      onClick = transfer.clicked(TransferAction(kind: taOpenDetails, arg1: entry.key)),
+      styles = style({"width": "full", "flex_grow": "1", "flex_shrink": "1", "height": "54"}))
+    var rowItems = @[fileBadge(entry), detail]
+    if quick:
+      rowItems.add(leaf.button("保存文件", key = "feed-save-" & entry.key,
+        onClick = transfer.clicked(TransferAction(kind: taExportInbox, arg1: entry.inbox.id)),
+        styles = style({"width": "30", "height": "40"})))
+    items.add(row(rowItems, key = "feed-row-" & entry.key,
+      styles = style({"width": "full", "height": "54", "gap": "10", "align": "center"})))
+  result.add(settingsScroll("transfer-scroll", items, gap = "0"))
 
 proc settingsView*(chord: uint32, recording: bool, status: string, trayReady: bool,
                    toggleRecording, quit: Callback, minimize: Callback = nil,
@@ -720,12 +805,11 @@ proc settingsView*(chord: uint32, recording: bool, status: string, trayReady: bo
       leaf.button(updateNavLabel, key = "nav-update", onClick = selectUpdate, styles = navButtonStyle)
     ], key = "sidebar-nav", styles = style({"width": "full", "gap": "4"})),
     column(@[], key = "sidebar-spacer", styles = style({"width": "full", "height": "full", "flex_grow": "1"})),
-    standard.separator(key = "footer-divider"),
-    standard.cardDescription(trayLabel, key = "tray"),
+    lineText(trayLabel, "tray", 26),
     leaf.button("退出拾光", key = "quit", onClick = quit,
       styles = style({"width": "full", "height": "34"}))
   ], key = "sidebar", styles = style({"width": $settingsSidebarWidth, "height": "full",
-    "padding": "14", "gap": "8"}))
+    "padding": "14", "gap": "2"}))
   let bodyChildren = case activeTab
     of stGeneral:
       generalPage(chord, recording, status, trayReady, toggleRecording, startup, startupError, onStartup)
@@ -733,11 +817,14 @@ proc settingsView*(chord: uint32, recording: bool, status: string, trayReady: bo
       transferPage(transfer)
     of stUpdate:
       updatePage(update)
+  let pageGap = case activeTab
+    of stGeneral: "24"
+    of stTransfer: "4"
+    of stUpdate: "16"
   let body = column(bodyChildren, key = "body", styles = style({"width": "full",
-    "height": "full", "flex_grow": "1", "padding": "16", "gap": "12"}))
+    "height": "full", "flex_grow": "1", "px": $settingsBodyInset, "py": "14", "gap": pageGap}))
   column(@[
     captionRow,
-    standard.separator(key = "caption-divider"),
     row(@[sidebar, body], key = "workspace", styles = style({"width": "full",
       "height": "full", "flex_grow": "1"}))
   ], key = "settings", styles = style({"width": "full", "height": "full"}))

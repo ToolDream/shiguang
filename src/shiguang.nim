@@ -51,6 +51,7 @@ proc sg_sharing_export(id: cstring): cint
 proc sg_sharing_random_key(key: ptr char): cint
 proc sg_sharing_edit_key(key: ptr char): cint
 proc sg_exit()
+proc sg_confirm_exit()
 proc sg_fatal(message: cstring)
 {.pop.}
 
@@ -77,30 +78,63 @@ proc consumeSharing(raw: cstring): string =
 
 proc readTransfer(): TransferState = parseTransferState(consumeSharing(sg_sharing_state()))
 
-proc handleTransfer(t: var TransferUi, a: TransferAction) =
+proc resetPairDraft(t: var TransferUi) =
+  t.pairMode = "lan"
+  t.pairAddr = ""
+  t.pairPin = ""
+  t.pairKey = ""
+  t.pairPermit = ""
+  t.pairVerified = false
+  inc t.pairResetToken
+
+proc handleTransfer*(t: var TransferUi, a: TransferAction) =
   var request: string
   t.feedback = ""
   case a.kind
   of taPowerOn: request = simpleActionJson("on")
   of taPowerOff:
     request = simpleActionJson("off")
-    t.pairKey = ""
-    t.pairPermit = ""
-    t.pairVerified = false
+    t.pairStep = psDevices
+    t.resetPairDraft()
   of taOpenDevices: t.showDevices = true
   of taCloseDevices:
     t.showDevices = false
-    t.pairKey = ""
-    t.pairPermit = ""
-    t.pairVerified = false
+    t.pairStep = psDevices
+    t.resetPairDraft()
     t.pendingRevokePin = ""
-  of taToggleDestinations:
-    t.expandedFileId = if t.expandedFileId == a.arg1: "" else: a.arg1
+  of taAddDevice:
+    if t.state.on and not t.state.stopPending:
+      t.resetPairDraft()
+      t.showDevices = true
+      t.pairStep = psChoose
+      t.pendingRevokePin = ""
+  of taBackToDevices:
+    t.pairStep = psDevices
+    t.resetPairDraft()
+  of taManualDevice:
+    if t.state.on and not t.state.stopPending and t.pairStep == psChoose:
+      t.resetPairDraft()
+      t.pairStep = psDetails
+  of taOpenDetails, taCloseDetails:
+    t.detailKey = if a.kind == taOpenDetails: a.arg1 else: ""
     t.pendingCancelKey = ""
+  of taPauseDelivery, taResumeDelivery:
+    if not t.state.on or t.state.stopPending: return
+    for r in t.state.outgoing:
+      if r.id == a.arg1 and r.pin == a.arg2 and "out:" & r.fileId == t.detailKey and r.cancelable:
+        let pause = a.kind == taPauseDelivery
+        if pause != (r.status == "paused"): request = pauseDeliveryJson(r.id, r.pin, pause)
+        break
+  of taRetryDelivery:
+    if not t.state.on or t.state.stopPending: return
+    for r in t.state.outgoing:
+      if r.id == a.arg1 and r.pin == a.arg2 and "out:" & r.fileId == t.detailKey and r.retryable:
+        request = retryDeliveryJson(r.id, r.pin)
+        break
   of taAskCancelDelivery, taConfirmCancelDelivery:
     let key = a.arg1 & "\0" & a.arg2
     for r in t.state.outgoing:
-      if r.id == a.arg1 and r.pin == a.arg2 and r.fileId == t.expandedFileId and r.cancelable:
+      if r.id == a.arg1 and r.pin == a.arg2 and "out:" & r.fileId == t.detailKey and r.cancelable:
         if a.kind == taAskCancelDelivery: t.pendingCancelKey = key
         elif t.pendingCancelKey == key:
           t.pendingCancelKey = ""
@@ -109,7 +143,9 @@ proc handleTransfer(t: var TransferUi, a: TransferAction) =
   of taDismissCancelDelivery: t.pendingCancelKey = ""
   of taExportInbox:
     case sg_sharing_export(a.arg1.cstring)
-    of 0: t.feedback = "文件已保存"
+    of 0:
+      if a.arg1 notin t.savedInbox: t.savedInbox.add(a.arg1)
+      t.feedback = "文件已保存"
     of 1: discard # user cancelled
     of 2: t.feedback = "目标已存在，未覆盖"
     else: t.feedback = "无法保存文件"
@@ -120,14 +156,13 @@ proc handleTransfer(t: var TransferUi, a: TransferAction) =
       else: t.pairPermit
     t.feedback = if val.len > 0 and sg_sharing_copy_text(val.cstring) != 0: "已复制" else: "未能复制"
   of taSelectFound:
-    t.pairPin = a.arg1
-    t.pairAddr = a.arg2
-    t.pairMode = "lan"
-    inc t.pairResetToken
-  of taModeOpen: t.pairModeOpen = a.flag
+    if t.state.on and not t.state.stopPending and t.pairStep == psChoose:
+      t.resetPairDraft()
+      t.pairStep = psDetails
+      t.pairPin = a.arg1
+      t.pairAddr = a.arg2
   of taModeChange:
     t.pairMode = a.arg1
-    t.pairModeOpen = false
   of taEditAddr: t.pairAddr = a.arg1
   of taEditPin: t.pairPin = a.arg1
   of taEditKey, taGenerateKey:
@@ -154,17 +189,17 @@ proc handleTransfer(t: var TransferUi, a: TransferAction) =
     if t.pendingRevokePin == a.arg1:
       request = revokeJson(a.arg1)
       t.pendingRevokePin = ""
-  if a.kind in {taModeChange,taSelectFound,taEditKey,taGenerateKey}: t.pairPermit = ""
-  if a.kind in {taModeChange,taSelectFound,taEditAddr,taEditPin,taEditKey,taGenerateKey}: t.pairVerified = false
+  if a.kind in {taModeChange,taEditKey,taGenerateKey}: t.pairPermit = ""
+  if a.kind in {taModeChange,taEditAddr,taEditPin,taEditKey,taGenerateKey}: t.pairVerified = false
   if request.len > 0:
     let reply = parseControlReply(consumeSharing(sg_sharing_control(request.cstring)))
     if not reply.ok: t.feedback = reply.error
+    elif a.kind == taRetryDelivery: t.feedback = "已请求与该设备同步"
     elif a.kind == taDerivePermit: t.pairPermit = reply.permit
     elif a.kind == taApprovePeer:
       t.feedback = "已批准设备，等待双方同步"
-      t.pairVerified = false
-      t.pairKey = ""
-      t.pairPermit = ""
+      t.pairStep = psDevices
+      t.resetPairDraft()
     t.state = readTransfer()
 
 type SettingsState = object
@@ -258,7 +293,7 @@ let Settings* = defineComponent[tuple[], State[SettingsState]]("Settings",
         recordKey = nil
       discard session.update(proc(old: SettingsState): SettingsState =
         result = old
-        result.transfer = TransferUi(pairMode: "lan")
+        result.transfer = TransferUi(pairMode: "lan", savedInbox: old.transfer.savedInbox)
         if tab == stTransfer: result.transfer.state = readTransfer()
         result.activeTab = tab
         result.channelOpen = false
@@ -273,7 +308,8 @@ let Settings* = defineComponent[tuple[], State[SettingsState]]("Settings",
         if next != model.transfer.state or openPage:
           discard session.update(proc(old: SettingsState): SettingsState =
             result = old
-            if openPage: result.transfer = TransferUi(pairMode: "lan")
+            if openPage:
+              result.transfer = TransferUi(pairMode: "lan", savedInbox: old.transfer.savedInbox)
             result.transfer.state = next)
     var transferView = model.transfer
     transferView.onAction = proc(action: TransferAction) =
@@ -283,7 +319,7 @@ let Settings* = defineComponent[tuple[], State[SettingsState]]("Settings",
         result = old
         result.transfer = next)
     let view = settingsView(model.chord, model.recording, model.status, model.trayReady,
-      toggleRecording, proc(e: Event) = sg_exit(),
+      toggleRecording, proc(e: Event) = sg_confirm_exit(),
       proc(e: Event) = sg_settings_caption(0),
       proc(e: Event) = sg_settings_caption(1),
       startup = model.startup, startupError = model.startupError, onStartup = toggleStartup,
@@ -449,7 +485,9 @@ proc runSettingsHost(background, confirming: bool): int =
       return 1
     if message.hwnd == settingsWindow and message.message == transferMessage:
       if transferTick != nil:
-        try: runtime.uiTask(proc() = transferTick(true))
+        try:
+          runtime.uiTask(proc() = transferTick(true))
+          syncSettingsStyleNow()
         except Exception as error:
           settingsError = error
           sg_exit()
@@ -461,6 +499,7 @@ proc runSettingsHost(background, confirming: bool): int =
         of 0:
           if transferTick != nil and IsWindowVisible(settingsWindow) != 0:
             runtime.uiTask(proc() = transferTick(false))
+            syncSettingsStyleNow()
           tickUpdates()
           discard attemptAutomaticUpdate()
         of 1: handleUpdateAction(uaRestart, fromTray = true)
@@ -516,7 +555,11 @@ proc runSettingsHost(background, confirming: bool): int =
   result = window.pump()
   if settingsError != nil: raise settingsError
 
+proc relaunchDos(): cint {.cdecl, importc: "sg_update_relaunch_dos".}
+
 proc main(): int =
+  # The child enters the ordinary startup gate. Confirmation handles stay in this process.
+  if paramCount() == 0 and relaunchDos() != 0: return 0
   let background = paramCount() == 1 and paramStr(1) == "--startup"
   let confirming = confirmationMode()
   defer: closeUpdateStartup()

@@ -294,6 +294,25 @@ func SGExport(id *C.char) *C.char {
 	return C.CString(p)
 }
 
+//export SGInboxPreview
+func SGInboxPreview(id *C.char, size *C.size_t) unsafe.Pointer {
+	if size == nil || id == nil {
+		return nil
+	}
+	*size = 0
+	p, done := pinPanel()
+	defer done()
+	if p == nil || runtime.GOOS != "windows" {
+		return nil
+	}
+	data, err := p.Device.ReceiptPreview(C.GoString(id))
+	if err != nil {
+		return nil
+	}
+	*size = C.size_t(len(data))
+	return C.CBytes(data)
+}
+
 //export SGSuspend
 func SGSuspend() {
 	host.Lock()

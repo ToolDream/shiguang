@@ -19,6 +19,7 @@ type
     ## localized guidance; it never parses the English diagnostic in `error`.
     ufNone,                          # nothing to report
     ufInstalledInventory,            # the running install's signed inventory is missing or unusable
+    ufInstalledIo,                   # the installed inventory could not be read
     ufNetwork,                       # the update source was unreachable or answered unusably
     ufRemoteSignature,               # a qualifying release failed signature or manifest checks
     ufPersistence,                   # the check throttle could not be saved

@@ -104,6 +104,27 @@ func (d *Device) currentProof(it Item, p *inboxProof) bool {
 	return unchanged(p.info, st)
 }
 
+// Preview bytes come from the same checked private handle as receipt proofs.
+func (d *Device) ReceiptPreview(id string) ([]byte, error) {
+	const limit = 8 << 20
+	d.mu.Lock()
+	it, ok := d.entries["in"+id]
+	d.mu.Unlock()
+	if !ok || it.Size <= 0 || it.Size > limit {
+		return nil, denied
+	}
+	f, _, err := d.openPayload(it)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, it.Size+1))
+	if err != nil || int64(len(data)) != it.Size || contentID(it.Name, data) != id {
+		return nil, denied
+	}
+	return data, nil
+}
+
 // Hash outside mu. Bound pre-manifest work: an unusually slow inventory must
 // yield to the normal streaming path rather than let the peer's idle timer fire.
 func (d *Device) inspectPayload(it Item, check func() error, until time.Time) (*inboxProof, error) {
@@ -218,6 +239,7 @@ func (d *Device) commitExisting(it, old Item, tmp string, p *inboxProof) error {
 		defer os.RemoveAll(tmp)
 	}
 	it.Created = time.Now().Unix()
+	it.From = old.From
 	if e := writeItemMeta(tmp, it); e != nil {
 		return e
 	}

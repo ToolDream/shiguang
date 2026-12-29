@@ -3,7 +3,7 @@ import leaf/ui/tokens
 import leaf/[backend, backend_session, native_theme]
 import leaf/styles
 import std/[options, os, strutils, tables, tempfiles, times]
-import ../src/[updater, update_policy]
+import ../src/[updater, update_policy, transfer_model]
 import leaf/native_layout
 import leaf/backends/win32/capabilities
 import ../src/settings_view
@@ -23,7 +23,7 @@ proc find(node: Node, key: string): Node =
     let match = find(child, key)
     if match != nil: return match
 
-proc requireSettingsGeometry(view: Node) =
+proc requireSettingsGeometry(view: Node, clientHeight = settingsHeight) =
   var entities = initTable[NodeHandle, MountedEntity]()
   var ids = initTable[string, NodeHandle]()
   proc visit(node: Node, parent: NodeHandle, index: int) =
@@ -33,7 +33,18 @@ proc requireSettingsGeometry(view: Node) =
       nodeId: node.key, kind: node.kind, props: normalizeProps(node))
     for i, child in node.children: visit(child, id, i)
   visit(view, NoHandle, 0)
-  let boxes = layoutTree(entities, DipSize(width: settingsWidth, height: settingsHeight),
+  if ids.hasKey("pair-pin"):
+    let content = ids["devices-scroll-psDetails-content"]
+    let measure: MeasureProc = proc(entity: MountedEntity, available: DipSize): DipSize =
+      DipSize(width: (if entity.kind == NodeKind.input: 2048 else: 32), height: 20)
+    let width = float64(settingsWidth - settingsSidebarWidth - 2 * settingsBodyInset - 20)
+    let measured = measureSubtree(entities, content, DipSize(width: width, height: 1000), measure)
+    doAssert measured.width <= width, "long EDIT text must not widen the vertical scroll content"
+    let frame = DipRect(width: width, height: measured.height)
+    for box in layoutSubtree(entities, content, frame, frame, measure):
+      if box.handle in [ids["pair-addr"], ids["pair-pin"]]:
+        doAssert box.rect.width == width, "each pairing editor fills the available row"
+  let boxes = layoutTree(entities, DipSize(width: settingsWidth, height: float64(clientHeight)),
     proc(entity: MountedEntity, available: DipSize): DipSize =
       # Intrinsic labels/keycaps use ample placeholder widths; the layout
       # assertions concern only the fixed control slots and clipping.
@@ -46,13 +57,12 @@ proc requireSettingsGeometry(view: Node) =
   for dpi in [96, 144]:
     let quit = pixelEdges(box("quit").rect, dpi)
     let sidebarRight = (settingsSidebarWidth - 14) * dpi div 96
-    let cardRight = (settingsWidth - 32) * dpi div 96
+    let contentRight = (settingsWidth - settingsBodyInset) * dpi div 96
     let fullWidth = settingsWidth * dpi div 96
     let captionRow = pixelEdges(box("caption-row").rect, dpi)
     let caption = pixelEdges(box("caption").rect, dpi)
     let minimize = pixelEdges(box("minimize").rect, dpi)
     let close = pixelEdges(box("close").rect, dpi)
-    let captionDivider = pixelEdges(box("caption-divider").rect, dpi)
     let sidebar = pixelEdges(box("sidebar").rect, dpi)
     let body = pixelEdges(box("body").rect, dpi)
     let navGeneral = pixelEdges(box("nav-general").rect, dpi)
@@ -68,16 +78,13 @@ proc requireSettingsGeometry(view: Node) =
       minimize.bottom - minimize.top >= 36 * dpi div 96, "minimize hit target >= 42x36 dip"
     doAssert close.right - close.left >= 42 * dpi div 96 and
       close.bottom - close.top >= 36 * dpi div 96, "close hit target >= 42x36 dip"
-    doAssert captionDivider.left == 0 and captionDivider.right == fullWidth and
-      captionDivider.top >= captionRow.bottom, "title bar divider must separate header across both columns"
-    doAssert sidebar.left == 0 and sidebar.top >= captionDivider.bottom and
-      body.top >= captionDivider.bottom and sidebar.top == body.top,
-      "sidebar and content must start together below the unified title bar"
+    doAssert sidebar.left == 0 and sidebar.top == captionRow.bottom and
+      body.top == sidebar.top, "sidebar and content begin at the title bar edge"
     if ids.hasKey("general"):
       let pageTitle = pixelEdges(box("general").rect, dpi)
       doAssert abs(navGeneral.top - pageTitle.top) <= 4 * dpi div 96,
         "first nav item must align with tightened general heading"
-      doAssert pageTitle.top - captionDivider.bottom <= 18 * dpi div 96,
+      doAssert pageTitle.top - captionRow.bottom <= 18 * dpi div 96,
         "general heading top padding must stay tight"
       let tip = pixelEdges(box("general-tip").rect, dpi)
       let card = pixelEdges(box("general-settings").rect, dpi)
@@ -93,7 +100,7 @@ proc requireSettingsGeometry(view: Node) =
       doAssert nav.right == sidebarRight, "sidebar nav right edge: " & key
     if ids.hasKey("change"):
       let change = pixelEdges(box("change").rect, dpi)
-      doAssert change.right == cardRight
+      doAssert change.right == contentRight
       doAssert change.bottom - change.top == 34 * dpi div 96
       doAssert quit.bottom - quit.top == change.bottom - change.top
     for i in 0..4:
@@ -102,7 +109,7 @@ proc requireSettingsGeometry(view: Node) =
         let b = box(key)
         let cap = pixelEdges(b.rect, dpi)
         let clip = pixelEdges(b.clip, dpi)
-        doAssert cap.right - cap.left >= 32 * dpi div 96, "keycap too narrow: " & key
+        doAssert cap.right - cap.left >= 26 * dpi div 96, "keycap too narrow: " & key
         doAssert cap.left >= clip.left and cap.top >= clip.top and
           cap.right <= clip.right and cap.bottom <= clip.bottom, "clipped keycap: " & key
     if ids.hasKey("software-update") and ids.hasKey("installed-version"):
@@ -112,26 +119,61 @@ proc requireSettingsGeometry(view: Node) =
       doAssert version.right - version.left >= 200 * dpi div 96, "version slot too narrow for dev tag"
     for key in ["startup", "update-channel-trigger", "auto-download", "update-progress"]:
       if ids.hasKey(key):
-        doAssert pixelEdges(box(key).rect, dpi).right == cardRight, "right edge: " & key
+        doAssert pixelEdges(box(key).rect, dpi).right == contentRight, "right edge: " & key
     if ids.hasKey("update-check"):
       let checkButton = pixelEdges(box("update-check").rect, dpi)
-      doAssert checkButton.left >= (settingsSidebarWidth + 32) * dpi div 96, "check button inside the card"
-      doAssert checkButton.right <= cardRight, "check button right edge"
+      doAssert checkButton.left >= (settingsSidebarWidth + settingsBodyInset) * dpi div 96
+      var rightmost = checkButton.right
+      doAssert checkButton.right <= contentRight, "check button right edge"
       for key in ["update-action", "update-cancel"]:
         if not ids.hasKey(key): continue
         let other = pixelEdges(box(key).rect, dpi)
-        doAssert other.left >= checkButton.right, "update buttons must not overlap: " & key
-        doAssert other.right <= cardRight, "update button right edge: " & key
+        doAssert other.left >= rightmost, "update buttons must not overlap: " & key
+        rightmost = other.right
+      doAssert rightmost == contentRight, "last update action must align with the content edge"
     if ids.hasKey("startup-label") and ids.hasKey("startup"):
       doAssert pixelEdges(box("startup-label").rect, dpi).left <
         pixelEdges(box("startup").rect, dpi).left
     if ids.hasKey("auto-download-label") and ids.hasKey("auto-download"):
       doAssert pixelEdges(box("auto-download-label").rect, dpi).left <
         pixelEdges(box("auto-download").rect, dpi).left
-    for key in ["caption-row", "caption", "caption-divider", "minimize", "close",
-        "nav-general", "nav-update", "tray", "quit", "change", "unregistered",
+    if ids.hasKey("channel-divider"):
+      let divider = pixelEdges(box("channel-divider").rect, dpi)
+      let autoDivider = pixelEdges(box("auto-download-divider").rect, dpi)
+      let status = pixelEdges(box("update-status").rect, dpi)
+      doAssert divider.left == autoDivider.left and divider.left == status.left
+      doAssert divider.right == autoDivider.right and divider.right == contentRight
+      doAssert status.top >= autoDivider.bottom
+    for key in ["transfer-empty", "transfer-scroll", "devices-scroll-psDevices",
+        "devices-scroll-psChoose", "devices-scroll-psDetails"]:
+      if not ids.hasKey(key): continue
+      let area = pixelEdges(box(key).rect, dpi)
+      doAssert area.bottom == pixelEdges(box("body").rect, dpi).bottom - 14 * dpi div 96,
+        "transfer content fills the available page height: " & key
+      doAssert area.right == contentRight and area.bottom > area.top
+    if ids.hasKey("transfer-illustration"):
+      let area = pixelEdges(box("transfer-empty").rect, dpi)
+      let illustration = pixelEdges(box("transfer-illustration").rect, dpi)
+      let copy = pixelEdges(box("transfer-empty-copy").rect, dpi)
+      doAssert illustration.left == area.left and illustration.right == area.right
+      doAssert illustration.bottom - illustration.top == 58 * dpi div 96
+      doAssert illustration.top >= area.top and illustration.bottom < copy.top and copy.bottom <= area.bottom
+      doAssert abs((illustration.top + copy.bottom) - (area.top + area.bottom)) <= 2
+      if ids.hasKey("transfer-add"):
+        let link = pixelEdges(box("transfer-add").rect, dpi)
+        let hint = pixelEdges(box("transfer-setup-hint").rect, dpi)
+        doAssert link.left >= copy.left and link.right == hint.left and hint.right <= copy.right
+        doAssert link.top >= copy.top and link.bottom <= copy.bottom
+        doAssert abs((link.left + hint.right) - (copy.left + copy.right)) <= 2
+      else:
+        let first = pixelEdges(box("transfer-empty-desc").rect, dpi)
+        let second = pixelEdges(box("transfer-empty-desc-next").rect, dpi)
+        doAssert first.left == copy.left and second.right == copy.right
+        doAssert first.top >= copy.top and first.bottom == second.top and second.bottom <= copy.bottom
+    for key in ["caption-row", "caption", "minimize", "close",
+        "nav-general", "nav-update", "tray", "quit", "change", "recording", "unregistered",
         "general-divider", "startup", "startup-status", "general-tip",
-        "software-update", "installed-version", "channel-divider",
+        "software-update", "installed-version", "channel-divider", "auto-download-divider",
         "update-channel-trigger", "auto-download", "update-action", "update-progress",
         "update-check", "update-cancel", "update-hint", "update-candidate",
         "last-check", "update-feedback"]:
@@ -144,15 +186,48 @@ proc requireSettingsGeometry(view: Node) =
         pixels.right <= clip.right and pixels.bottom <= clip.bottom, "clipped control: " & key
 
 let win32 = win32Capabilities(shadcnLight)
-doAssert settingsTitle == "拾光截图 · 设置", "unified title bar must use middle-dot brand title"
+block:
+  var receiving = TransferState(loaded: true, on: true, peers: @[PeerInfo(pin: "fixture")])
+  let wall = now()
+  let today = dateTime(wall.year, wall.month, wall.monthday, 12, zone = wall.timezone)
+  for i in 0..5:
+    let date = if i < 3: today elif i < 5: today - 1.days else: today - 2.days
+    receiving.items.add(InboxItem(id: $i, name: "测试" & $i & ".txt",
+      created: date.toTime.toUnix - i, size: 20))
+  for transfer in [TransferUi(state: TransferState(loaded: true)),
+      TransferUi(state: TransferState(loaded: true, on: true)),
+      TransferUi(state: TransferState(loaded: true, on: true, peers: @[PeerInfo(pin: "fixture")])),
+      TransferUi(state: receiving), TransferUi(state: receiving, showDevices: true),
+      TransferUi(state: receiving, showDevices: true, pairStep: psChoose),
+      TransferUi(state: receiving, showDevices: true, pairStep: psDetails, pairMode: "relay")]:
+    let view = settingsView(0, false, "", true, nil, nil, activeTab = stTransfer, transfer = transfer)
+    for height in [settingsHeight - 48, settingsHeight, settingsHeight + 80]:
+      requireSettingsGeometry(view, clientHeight = height)
+  let history = settingsView(0, false, "", true, nil, nil, activeTab = stTransfer,
+    transfer = TransferUi(state: receiving))
+  let content = find(history, "transfer-scroll-content")
+  doAssert content.children.len == 9
+  var contentHeight = 0.0
+  for child in content.children:
+    contentHeight += parseFloat(child.styles["height"])
+    if child.key == "feed-row-in:4":
+      let viewport = settingsHeight - settingsCaptionHeight - 28 - 32 - 4
+      for dpi in [96, 144]:
+        doAssert contentHeight * float(dpi) / 96 <= float(viewport * dpi) / 96,
+          "the first five entries and their two dates must fit a 436-DIP window"
+  doAssert contentHeight > float(settingsHeight - settingsCaptionHeight - 28 - 32 - 4),
+    "the sixth entry must be reachable through overflow"
+  echo "Transfer empty illustration, inline setup, history and device layout at 96 and 144 DPI passed"
+
+doAssert settingsTitle == "拾光截图", "unified title bar uses the app name"
 var selectedTab = stGeneral
 let initialView = settingsView(0x0653'u32, false, "", true, nil, nil,
   activeTab = stGeneral, onSelectTab = proc(tab: SettingsTab) = selectedTab = tab)
 doAssert find(initialView, "brand-title") == nil, "sidebar must not duplicate brand header"
-doAssert find(initialView, "caption-divider") != nil, "title bar must separate header from columns"
-doAssert find(initialView, "caption").text == "拾光截图 · 设置"
+doAssert find(initialView, "caption-divider") == nil, "paper runs from the caption into the body"
+doAssert find(initialView, "caption").text == "拾光截图"
 doAssert find(initialView, "general") != nil, "general tab must show general preferences"
-doAssert find(initialView, "general-subtitle").text == "管理截图快捷键与 Windows 登录启动设置。"
+doAssert find(initialView, "general-subtitle") == nil
 doAssert find(initialView, "startup-description").text == "开机自动驻留托盘，不弹出设置窗口。"
 doAssert find(initialView, "general-tip").text == "关闭设置窗口后，拾光仍在托盘待命。"
 doAssert find(initialView, "nav-general") != nil and find(initialView, "nav-update") != nil,
@@ -273,7 +348,7 @@ block:
   doAssert requested[^1] == uaStable
   let download = engine.requestDownload().get
   for (phase, label, action, command) in [
-      (upIdle, "已是最新版本", "", uaCheck), (upChecking, "正在检查更新", "", uaCheck),
+      (upIdle, "手动更新", "", uaCheck), (upChecking, "正在检查更新", "", uaCheck),
       (upCheckFailed, "暂时无法检查更新", "", uaCheck),
       (upDownloading, "正在下载并验证", "", uaCheck),
       (upDownloadFailed, "下载未成功", "重试下载", uaDownload),
@@ -296,7 +371,10 @@ block:
       doAssert find(v, "update-check") == nil and find(v, "update-action") == nil
       doAssert find(v, "update-hint") == nil
     else:
-      doAssert find(v, "update-hint").text.contains("空闲自动重启")
+      if phase in {upIdle, upCheckFailed}:
+        doAssert find(v, "update-hint").text.contains("空闲时自动重启")
+      else:
+        doAssert find(v, "update-hint") == nil
       doAssert find(v, "update-check").text == "检查并安装更新"
       activate(v, "update-check", Event(kind: click))
       doAssert requested[^1] == uaCheck
@@ -316,17 +394,22 @@ block:
     armed.result = rrCandidate
     let v = render(armed)
     doAssert find(v, "update-cancel").text == "取消自动安装"
+    doAssert find(v, "update-check") == nil
     doAssert find(v, "update-action") == nil
     doAssert find(v, "update-candidate").text.contains(expected)
     discard checkCapabilities(mount(v), win32, strict)
     requireSettingsGeometry(v)
     activate(v, "update-cancel", Event(kind: click))
     doAssert requested[^1] == uaCancelAutoInstall
+    var cancelled = armed
+    cancelled.autoInstall = false
+    cancelled.installReady = false
+    let cancelledView = render(cancelled)
+    doAssert find(cancelledView, "update-cancel") == nil
+    activate(cancelledView, "update-check", Event(kind: click))
+    doAssert requested[^1] == uaCheck
     if phase == upReady:
-      var cancelled = armed
-      cancelled.autoInstall = false
-      cancelled.installReady = false
-      doAssert find(render(cancelled), "update-action").text == "重启更新"
+      doAssert find(cancelledView, "update-action").text == "重启更新"
   # A genuinely newer candidate was adopted: the round is authorized, but nothing is
   # downloaded yet, so the page must neither promise an install nor a done download.
   var adopted = engine.snapshot
@@ -337,6 +420,7 @@ block:
   let adoptedView = render(adopted)
   doAssert find(adoptedView, "update-status").text == "发现新版本"
   doAssert find(adoptedView, "update-cancel") != nil
+  doAssert find(adoptedView, "update-check") == nil
   doAssert find(adoptedView, "update-action") == nil
   doAssert "已下载" notin captions(adoptedView).join(" ")
   discard checkCapabilities(mount(adoptedView), win32, strict)
@@ -361,6 +445,7 @@ block:
   # diagnostic in `error` never decides or supplies this text.
   var reasons: seq[string]
   for (failure, needle) in [(ufInstalledInventory, "退出并完整解压官方便携包"),
+                            (ufInstalledIo, "目录权限"),
                             (ufNetwork, "网络"), (ufRemoteSignature, "签名"),
                             (ufPersistence, "没有开始")]:
     var blocked = engine.snapshot
@@ -400,6 +485,18 @@ block:
   let upToDateView = render(upToDate)
   doAssert find(upToDateView, "update-status").text == "已是最新版本"
   doAssert "没有可安装" notin captions(upToDateView).join(" ")   # the status already says it
+  let failedPath = dir / "failed-check.settings"
+  var failedCheck = openUpdater(failedPath, installed)
+  let attempt = failedCheck.requestCheck(1_765_000_000).job.get
+  doAssert failedCheck.complete(attempt, error = "fixture network error", failure = ufNetwork)
+  let beforeExit = render(failedCheck.snapshot)
+  doAssert find(beforeExit, "update-status").text == "暂时无法检查更新"
+  let reopened = openUpdater(failedPath, installed).snapshot
+  let reopenedView = render(reopened)
+  doAssert reopened.settings.lastCheck > 0 and reopened.result == rrNone
+  doAssert find(reopenedView, "update-status").text == "手动更新"
+  doAssert find(reopenedView, "last-check").text == find(beforeExit, "last-check").text
+  requireSettingsGeometry(reopenedView)
   doAssert engine.complete(download)
   doAssert engine.setChannel(ucStable)
   view = render(engine.snapshot)
@@ -496,9 +593,9 @@ block:
     doAssert "请先完成" in find(render(last), "update-feedback").text
     doAssert downloads.setChannel(ucStable)
     publish() # The bridge notifies before the channel command returns.
-    assertStatus("已是最新版本")
+    assertStatus("手动更新")
     publish(some(updateActionFeedback(uaStable, true)))
-    assertStatus("已是最新版本")
+    assertStatus("手动更新")
     doAssert selected(render(last)) == "正式版"
 
   block:
@@ -681,16 +778,41 @@ block:
   echo "leaf_theme_tokens.h matches Leaf's Pine Paper tokens"
 
 block:
-  # desktop_win.c 把 Leaf UiRole 序数 +1 存进 Leaf.Ui.Role 窗口属性，五个常量是 C 侧硬编码；
-  # Leaf 只承诺追加角色不改已有序数，这里钉住这五个值，序数漂移要在 CI 就失败。
-  doAssert ord(UiRole.card) + 1 == 3, "Leaf UiRole.card 序数变了"
+  # The Win32 settings painter reads Leaf.Ui.Role as ord(role) + 1.
   doAssert ord(UiRole.badge) + 1 == 17, "Leaf UiRole.badge 序数变了"
   doAssert ord(UiRole.separator) + 1 == 18, "Leaf UiRole.separator 序数变了"
   doAssert ord(UiRole.kbd) + 1 == 25, "Leaf UiRole.kbd 序数变了"
   doAssert ord(UiRole.selectTrigger) + 1 == 47, "Leaf UiRole.selectTrigger 序数变了"
+  doAssert ord(UiVariant.link) == 5, "Leaf UiVariant.link 序数变了"
   echo "Leaf UiRole ordinals behind desktop_win.c are unchanged"
 
 when defined(windows) and defined(amd64):
+  block:
+    const pinA = "1".repeat(64)
+    const pinB = "f".repeat(64)
+    var transfer = TransferUi(state: TransferState(on: true, loaded: true),
+      showDevices: true, pairStep: psDetails, pairMode: "relay", pairAddr: "192.0.2.1:4000",
+      pairPin: pinA, pairKey: "fixture-key", pairPermit: "fixture-permit", pairVerified: true)
+    transfer.handleTransfer(TransferAction(kind: taEditAddr, arg1: "192.0.2.2:4000"))
+    doAssert transfer.pairAddr == "192.0.2.2:4000" and transfer.pairPin == pinA
+    doAssert transfer.pairKey == "fixture-key" and not transfer.pairVerified
+    transfer.handleTransfer(TransferAction(kind: taToggleVerify, flag: true))
+    doAssert transfer.pairVerified
+    # The detail page's Back action returns to the selection step.
+    transfer.handleTransfer(TransferAction(kind: taAddDevice))
+    doAssert transfer.pairStep == psChoose and transfer.pairMode == "lan"
+    doAssert transfer.pairKey == "" and transfer.pairPermit == "" and not transfer.pairVerified
+    doAssert transfer.pairPin == "" and transfer.pairAddr == "" and transfer.pairResetToken == 1
+    transfer.handleTransfer(TransferAction(kind: taSelectFound, arg1: pinB, arg2: "192.0.2.3:4000"))
+    doAssert transfer.pairStep == psDetails and transfer.pairPin == pinB
+    doAssert transfer.pairAddr == "192.0.2.3:4000" and transfer.pairResetToken == 2
+    doAssert transfer.pairKey == "" and transfer.pairPermit == "" and not transfer.pairVerified
+    transfer.handleTransfer(TransferAction(kind: taAddDevice))
+    transfer.handleTransfer(TransferAction(kind: taManualDevice))
+    doAssert transfer.pairStep == psDetails and transfer.pairMode == "lan"
+    doAssert transfer.pairPin == "" and transfer.pairAddr == "" and transfer.pairResetToken == 4
+    echo "Pairing drafts are reset across device selection and retained during editing"
+
   {.push stdcall, dynlib: "user32.dll", importc, raises: [].}
   proc EnumChildWindows(parent: HWND, cb: proc(w: HWND, lp: LPARAM): BOOL {.stdcall.}, lp: LPARAM): BOOL
   proc GetPropW(w: HWND, name: WidePtr): HANDLE

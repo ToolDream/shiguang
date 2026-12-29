@@ -61,8 +61,8 @@ static void test_official_theme_source(void) {
     assert(settings_light.accent == light.accent && settings_dark.accent == dark.accent);
     assert(settings_light.ink == light.ink && settings_dark.ink == dark.ink);
     assert(settings_light.surface != settings_dark.surface);
-    assert(settings_light.sidebar != settings_light.surface);
-    assert(settings_dark.sidebar != settings_dark.surface);
+    assert(settings_light.keycap == settings_light.surface);
+    assert(settings_dark.keycap == settings_dark.surface);
 }
 
 static double ink_contrast(uint32_t fill, uint32_t ink) {
@@ -106,8 +106,7 @@ static void test_settings_palette(bool dark) {
     UiFace accent = ui_settings_accent_face(&palette, false);
     UiFace accent_pressed = ui_settings_accent_face(&palette, true);
     UiFace body = {palette.surface, palette.ink};
-    UiFace card = {palette.card, palette.ink};
-    UiFace banner = {palette.banner, palette.ink};
+    UiFace muted = {palette.surface, palette.muted};
     UiFace keycap = {palette.keycap, palette.ink};
     printf("%s settings primary %.2f:1 / %.2f:1, accent %.2f:1 / %.2f:1, ink %.2f:1\n",
            dark ? "dark" : "light", contrast(normal), contrast(pressed),
@@ -115,8 +114,8 @@ static void test_settings_palette(bool dark) {
     fflush(stdout);
     assert(contrast(normal) >= 4.5 && contrast(pressed) >= 4.5);
     assert(contrast(accent) >= 4.5 && contrast(accent_pressed) >= 4.5);
-    assert(contrast(body) >= 4.5 && contrast(card) >= 4.5);
-    assert(contrast(banner) >= 4.5 && contrast(keycap) >= 4.5);
+    assert(contrast(body) >= 4.5 && contrast(muted) >= 4.5);
+    assert(contrast(keycap) >= 4.5);
     assert(normal.fill != pressed.fill && accent.fill != accent_pressed.fill);
 }
 
@@ -136,8 +135,8 @@ static void test_invalidation(void) {
     SettingsPalette sp = ui_settings_palette(false), snext = sp;
     assert(ui_settings_palette_equal(&sp, &snext));
 #define SCHANGE(field) do { snext = sp; snext.field ^= 1; assert(!ui_settings_palette_equal(&sp, &snext)); } while (0)
-    SCHANGE(surface); SCHANGE(sidebar); SCHANGE(card); SCHANGE(card_edge);
-    SCHANGE(divider); SCHANGE(keycap); SCHANGE(banner); SCHANGE(banner_edge);
+    SCHANGE(surface); SCHANGE(card_edge);
+    SCHANGE(divider); SCHANGE(keycap);
     SCHANGE(ink); SCHANGE(muted); SCHANGE(edge); SCHANGE(hover);
     SCHANGE(active); SCHANGE(active_ink); SCHANGE(pressed);
     SCHANGE(accent); SCHANGE(accent_pressed); SCHANGE(accent_ink); SCHANGE(focus);

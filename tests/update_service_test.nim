@@ -278,6 +278,21 @@ suite "blocked check reasons":
       check not service.download()
       check service.beginRestart(true).isNone
 
+  test "an inaccessible inventory path blocks updates with a file access reason":
+    scenario = dsShortSigned
+    let dir = createTempDir("sg-update-path-", "")
+    defer: removeDir(dir)
+    let blocked = dir / "file-instead-of-directory"
+    writeFile(blocked, "file")
+    let service = newUpdateService(dir, current, RollingKey, scripted, blocked)
+    defer: service.close()
+    check service.checkNow(100000)
+    service.waitPhase(upCheckFailed)
+    check service.snapshot.failure == ufInstalledIo
+    check service.snapshot.candidate.isNone
+    check not service.download()
+    check service.beginRestart(true).isNone
+
   test "an unreachable source and a refused signature are different reasons":
     scenario = dsShortSigned
     let offlineDir = createTempDir("sg-update-offline-", "")

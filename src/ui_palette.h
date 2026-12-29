@@ -23,7 +23,7 @@ typedef struct {
 } UiPalette;
 
 typedef struct {
-    uint32_t surface, sidebar, card, card_edge, divider, keycap, banner, banner_edge;
+    uint32_t surface, card_edge, divider, keycap;
     uint32_t ink, muted, edge, hover, active, active_ink, pressed;
     uint32_t accent, accent_pressed, accent_ink, focus;
     uint32_t warning, success;
@@ -91,13 +91,9 @@ static inline UiPalette ui_normal_palette(bool dark) {
 static inline SettingsPalette ui_settings_palette(bool dark) {
     if (dark) return (SettingsPalette){
         .surface = UI_TOKEN(SG_THEME_DARK_BACKGROUND),
-        .sidebar = UI_TOKEN(SG_THEME_DARK_CARD),
-        .card = UI_TOKEN(SG_THEME_DARK_CARD),
         .card_edge = UI_TOKEN(SG_THEME_DARK_BORDER),
-        .divider = UI_TOKEN(SG_THEME_DARK_BORDER),
-        .keycap = UI_TOKEN(SG_THEME_DARK_SECONDARY),
-        .banner = UI_TOKEN(SG_THEME_DARK_ACCENT),
-        .banner_edge = UI_TOKEN(SG_THEME_DARK_BORDER_STRONG),
+        .divider = UI_TOKEN(0x323635u),
+        .keycap = UI_TOKEN(SG_THEME_DARK_BACKGROUND),
         .ink = UI_TOKEN(SG_THEME_DARK_FOREGROUND),
         .muted = UI_TOKEN(SG_THEME_DARK_MUTED_FOREGROUND),
         .edge = UI_TOKEN(SG_THEME_DARK_INPUT),
@@ -114,13 +110,9 @@ static inline SettingsPalette ui_settings_palette(bool dark) {
     };
     return (SettingsPalette){
         .surface = UI_TOKEN(SG_THEME_LIGHT_BACKGROUND),
-        .sidebar = UI_TOKEN(SG_THEME_LIGHT_CARD),
-        .card = UI_TOKEN(SG_THEME_LIGHT_CARD),
         .card_edge = UI_TOKEN(SG_THEME_LIGHT_BORDER),
-        .divider = UI_TOKEN(SG_THEME_LIGHT_BORDER),
-        .keycap = UI_TOKEN(SG_THEME_LIGHT_SECONDARY),
-        .banner = UI_TOKEN(SG_THEME_LIGHT_ACCENT),
-        .banner_edge = UI_TOKEN(SG_THEME_LIGHT_BORDER_STRONG),
+        .divider = UI_TOKEN(0xDFE0DAu),
+        .keycap = UI_TOKEN(SG_THEME_LIGHT_BACKGROUND),
         .ink = UI_TOKEN(SG_THEME_LIGHT_FOREGROUND),
         .muted = UI_TOKEN(SG_THEME_LIGHT_MUTED_FOREGROUND),
         .edge = UI_TOKEN(SG_THEME_LIGHT_INPUT),
@@ -175,10 +167,8 @@ static inline bool ui_palette_equal(const UiPalette *a, const UiPalette *b) {
 }
 
 static inline bool ui_settings_palette_equal(const SettingsPalette *a, const SettingsPalette *b) {
-    return a->surface == b->surface && a->sidebar == b->sidebar &&
-        a->card == b->card && a->card_edge == b->card_edge &&
+    return a->surface == b->surface && a->card_edge == b->card_edge &&
         a->divider == b->divider && a->keycap == b->keycap &&
-        a->banner == b->banner && a->banner_edge == b->banner_edge &&
         a->ink == b->ink && a->muted == b->muted &&
         a->edge == b->edge && a->hover == b->hover && a->active == b->active &&
         a->active_ink == b->active_ink && a->pressed == b->pressed &&

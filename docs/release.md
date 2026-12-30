@@ -1,6 +1,6 @@
 # 构建与发布流水线
 
-唯一工作流是 `.github/workflows/build.yml`。Windows x64、Linux x86_64 和 Apple 三个 job 并行执行；开发版和正式版发布都要求三个 job 成功。Apple 保留原有 macOS、iPhone 未签名构建与单测，不发布安装包。
+唯一工作流是 `.github/workflows/build.yml`。Windows x64、Linux x86_64、Apple 和 Android 四个 job 并行执行，开发版和正式版发布都要求四个 job 成功。Apple 保留原有 macOS、iPhone 未签名构建与单测，不发布安装包。Android 只上传未签名 APK 与 SHA-256 校验构件，不发布。
 
 ## 触发
 
@@ -34,9 +34,13 @@
 3. `scripts/build_linux.sh` 生成唯一 ELF，`python3 -B scripts/package_linux.py` 将其打成 `.tar.gz`、pacman `.pkg.tar.zst` 和 `.deb`。`python3 -B tests/linux_packages_test.py` 从三包读回同一可执行文件、版本、提交及程序摘要，验证执行位、第三方许可与 Wayland 拦截符号导出。打包检查架构、动态库和依赖，CI 另用 dpkg-deb、APT 模拟安装以及独立 Arch 容器中的 pacman 安装、重装和 `ldd -r` 检查。
 4. `shiguang-linux-x86_64` 构件保留 14 天；`linux.sha256` 绑定仓库、源码提交、tag、第一父链序号、运行 ID 和三个包的 SHA-256。发布时从同一 run 下载两平台构件。联合签名前，要求 Windows `BUILD-MANIFEST.json` 的 `run` 和 `RUN_URL` 都等于由可信仓库与当前 `GITHUB_RUN_ID` 组成的运行链接。以 Linux 构建 job 输出独立核对清单摘要，重算固定集合中的全部哈希，再用单独的 `shiguang-linux/1` 域签署与 Windows 相同的源码身份及 Linux 文件清单。Windows 更新记录与 ZIP 格式不变，Linux 不接入客户端更新。
 
+### Android arm64
+
+`build-android` 在 `ubuntu-24.04` 上使用 Go 1.27.4、固定 JDK 21，以及 Android platform 36、build-tools 36.0.0、NDK 28.2.13676358。runner 缺组件时用 `sdkmanager --install` 按需补齐并复用已接受的 SDK 许可。先运行 `TransferModelTest` 和 `DocumentCopyTest` 轻量 JVM 回归，再调用 `scripts/build_sharing_android.sh` 生成未签名 arm64 APK 并执行包检查。独立构件保留 14 天，只含 `shiguang-android-arm64-unsigned.apk` 和 `.sha256` 校验，不签名，不进入开发版或正式版发布。下载入口：Actions → 对应运行 → Artifacts → `shiguang-android-arm64-unsigned`。
+
 ## 发布文件
 
-开发版、正式版和 Actions 构件内使用相同的包文件名，发布说明在 SHA-256 清单前列出选择方法、版本、提交和运行链接：
+开发版、正式版和 Actions 构件内，Windows 与 Linux 使用相同的包文件名，发布说明在 SHA-256 清单前列出选择方法、版本、提交和运行链接：
 
 - Windows x64：`shiguang-windows-x64.zip`。
 - Omarchy / Arch x64：`shiguang-omarchy-arch-x64.pkg.tar.zst`。

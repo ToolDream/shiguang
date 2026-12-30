@@ -77,7 +77,7 @@ xcrun simctl launch booted org.shiguang.ios
 ~~~sh
 bash scripts/build_sharing_android.sh
 ~~~
-产物 `build/shiguang-android-arm64-unsigned.apk` **未签名**。如工具版本/位置不同，设置 `ANDROID_HOME`、`ANDROID_BUILD_TOOLS`、`ANDROID_JAR`、`ANDROID_NDK_HOME`。用获准的签名流程对该 APK 签名并验证后才能安装。只有前台 Activity 与逐项只读授权的分享 Provider，不申请全盘读取权限，不启动后台服务。
+产物 `build/shiguang-android-arm64-unsigned.apk` **未签名**。CI 的 `build-android` 用同一脚本构建并检查，构件仅含该 APK 与 SHA-256 校验，保留 14 天，不发布到 Release。如工具版本/位置不同，设置 `ANDROID_HOME`、`ANDROID_BUILD_TOOLS`、`ANDROID_JAR`、`ANDROID_NDK_HOME`。用获准的签名流程对该 APK 签名并验证后才能安装。只有前台 Activity 与逐项只读授权的分享 Provider，不申请全盘读取权限，不启动后台服务。
 
 ## 验证边界
 

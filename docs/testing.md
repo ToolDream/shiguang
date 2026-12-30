@@ -88,7 +88,11 @@ python3 scripts/generate_toolbar_glyphs.py --check
 
 `build-apple` 在 `macos-15` 上用 Xcode 16.4 和 Go 1.27.4 调用 `scripts/build_sharing_apple.sh`，分别为 macOS 和 iPhone 设备 SDK 构建未签名的 Release 应用。脚本检查两个应用及内嵌 `ShiguangImport.appex` 的可执行文件和目标架构，并核对扩展类型、主应用和扩展 Info.plist 中展开的 App Group 一致。随后运行导出 PNG 像素测试和独立命名粘贴板测试，不触碰通用粘贴板。
 
-开发版和正式版发布都要求 Windows 与 Apple 关卡成功；非主分支推送只验证，不发布。Apple 作业不上传安装包，不启动模拟器。未签名构建不验证签名后的 App Group 授权、系统分享表单、全局快捷键或屏幕录制权限；这些仍需在对应设备上实测。
+开发版和正式版发布都要求 Windows、Linux、Apple 与 Android 四个关卡成功，非主分支推送只验证，不发布。Apple 作业不上传安装包，不启动模拟器。未签名构建不验证签名后的 App Group 授权、系统分享表单、全局快捷键或屏幕录制权限，这些仍需在对应设备上实测。
+
+## Android 自动构建关卡
+
+`build-android` 在 `ubuntu-24.04` 上用 Go 1.27.4、JDK 21 和 Android platform 36 / build-tools 36.0.0 / NDK 28.2.13676358，先运行 `TransferModelTest` 与 `DocumentCopyTest` 轻量 JVM 回归，再调用 `scripts/build_sharing_android.sh` 构建并检查未签名 arm64 APK。独立构件保留 14 天，仅含未签名 APK 与 SHA-256 校验，不签名，不进入 Release，下载入口见[发布流水线](release.md#android-arm64)。未签名构建与包结构检查不替代真机安装、系统选择器或传输验收。
 
 ## 离线路径与局域网大件
 

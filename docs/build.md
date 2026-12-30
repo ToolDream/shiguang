@@ -72,4 +72,4 @@ CI 用两个固定步骤准备编译链：
 
 Android APK 包含前台发送/接收 Activity 和系统分享入口。iOS 构建同时生成并内嵌分享扩展；主应用与扩展须配置匹配的 App Group，扩展不链接传输引擎。平台构建、签名环境边界和中继用法见[跨设备共享](sharing.md)。
 
-跨设备大文件使用协议 v4；参与传输的桌面和移动宿主须一同重建。Android 离线未签名构建仍用 `bash scripts/build_sharing_android.sh`；其 JNI 使用已打开的文件描述符，不解析来源应用提供的文件路径。大文件自测及磁盘前置条件见 [测试说明](testing.md#离线路径与局域网大件)。
+跨设备大文件使用协议 v4，参与传输的桌面和移动宿主须一同重建。Android 离线未签名构建仍用 `bash scripts/build_sharing_android.sh`，其 JNI 使用已打开的文件描述符，不解析来源应用提供的文件路径。CI 的 `build-android` 复用该脚本，只保留未签名 APK 与 SHA-256 校验构件。大文件自测及磁盘前置条件见 [测试说明](testing.md#离线路径与局域网大件)。

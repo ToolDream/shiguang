@@ -571,9 +571,105 @@ jobs:
           xcrun swiftc clients/apple/Mac/FileClipboard.swift tests/sharing_mac_clipboard.swift -o "$RUNNER_TEMP/clipboard-test"
           "$RUNNER_TEMP/clipboard-test"
 
+  build-android:
+    name: Android arm64 未签名构建与测试
+    if: github.event.deleted != true && !(github.ref_type == 'tag' && startsWith(github.ref_name, 'dev-'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ANDROID_PLATFORM: 'android-36'
+      ANDROID_BUILD_TOOLS_VERSION: '36.0.0'
+      ANDROID_NDK_VERSION: '28.2.13676358'
+    steps:
+      - name: 检出拾光源码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 选择固定 Go 工具链
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: 选择固定 JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 准备 Android SDK 与 NDK
+        run: |
+          sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}
+          platform="$sdk/platforms/$ANDROID_PLATFORM"
+          build_tools="$sdk/build-tools/$ANDROID_BUILD_TOOLS_VERSION"
+          ndk="$sdk/ndk/$ANDROID_NDK_VERSION"
+          clang="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          missing=()
+          [ -f "$platform/android.jar" ] || missing+=("platforms;$ANDROID_PLATFORM")
+          [ -x "$build_tools/aapt2" ] || missing+=("build-tools;$ANDROID_BUILD_TOOLS_VERSION")
+          [ -x "$clang" ] || missing+=("ndk;$ANDROID_NDK_VERSION")
+          if ((${#missing[@]})); then
+            manager=$(command -v sdkmanager || true)
+            if [ -z "$manager" ]; then
+              for candidate in "$sdk"/cmdline-tools/*/bin/sdkmanager; do
+                if [ -x "$candidate" ]; then manager=$candidate; break; fi
+              done
+            fi
+            if [ -z "$manager" ]; then
+              echo "找不到 sdkmanager，无法补齐：${missing[*]}" >&2
+              exit 1
+            fi
+            if ! "$manager" --sdk_root="$sdk" --install "${missing[@]}" </dev/null; then
+              echo "Android SDK 组件安装失败：${missing[*]}。请确认 runner 已接受所需 SDK 许可" >&2
+              exit 1
+            fi
+          fi
+          test -f "$platform/android.jar"
+          test -x "$build_tools/aapt2"
+          test -x "$clang"
+          {
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_SDK_ROOT=$sdk"
+            echo "ANDROID_BUILD_TOOLS=$build_tools"
+            echo "ANDROID_JAR=$platform/android.jar"
+            echo "ANDROID_NDK_HOME=$ndk"
+          } >> "$GITHUB_ENV"
+
+      - name: 轻量 JVM 回归
+        run: |
+          if [[ $(go env GOVERSION) != 'go1.27.4' ]]; then echo 'Go 工具链不匹配' >&2; exit 1; fi
+          java -version
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          javac -encoding UTF-8 --release 8 -d "$work/model" clients/android/java/org/shiguang/share/TransferModel.java tests/TransferModelTest.java
+          java -cp "$work/model" TransferModelTest
+          javac -encoding UTF-8 --release 8 -d "$work/copy" clients/android/java/org/shiguang/share/DocumentCopy.java tests/DocumentCopyTest.java
+          java -cp "$work/copy" org.shiguang.share.DocumentCopyTest
+
+      - name: 构建 arm64 未签名 APK 并检查
+        run: |
+          mkdir -p dist/android
+          ANDROID_APK_OUT="$PWD/dist/android/shiguang-android-arm64-unsigned.apk" bash scripts/build_sharing_android.sh
+          cd dist/android
+          sha256sum shiguang-android-arm64-unsigned.apk > shiguang-android-arm64-unsigned.apk.sha256
+          sha256sum -c shiguang-android-arm64-unsigned.apk.sha256
+          test -s shiguang-android-arm64-unsigned.apk
+          test -s shiguang-android-arm64-unsigned.apk.sha256
+
+      - name: 保存未签名 APK 与校验
+        uses: actions/upload-artifact@v4
+        with:
+          name: shiguang-android-arm64-unsigned
+          path: |
+            dist/android/shiguang-android-arm64-unsigned.apk
+            dist/android/shiguang-android-arm64-unsigned.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
+
   publish-dev:
     name: 更新唯一开发版预发布（dev-latest）
-    needs: [build, build-linux, build-apple]
+    needs: [build, build-linux, build-apple, build-android]
     env:
       LINUX_MANIFEST_SHA256: ${{ needs.build-linux.outputs.manifest }}
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.deleted != true
@@ -616,7 +712,7 @@ jobs:
 
   publish-release:
     name: 发布正式版本
-    needs: [build, build-linux, build-apple]
+    needs: [build, build-linux, build-apple, build-android]
     env:
       LINUX_MANIFEST_SHA256: ${{ needs.build-linux.outputs.manifest }}
     if: github.event_name == 'push' && github.event.deleted != true && github.ref_type == 'tag' && !startsWith(github.ref_name, 'dev-')

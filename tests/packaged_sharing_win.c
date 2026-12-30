@@ -10,14 +10,30 @@
 static DWORD target;
 static HWND controller, popup;
 static BOOL page;
-static BOOL CALLBACK transfer_controls(HWND w, LPARAM unused) {
-    (void)unused;
+typedef struct {
+    BOOL heading, devices;
+} TransferControls;
+
+static BOOL CALLBACK transfer_controls(HWND w, LPARAM context) {
+    TransferControls *controls = (TransferControls *)context;
+    DWORD pid = 0;
+    WCHAR kind[32];
+    GetWindowThreadProcessId(w, &pid);
+    if (pid != target || !IsWindowVisible(w) || !GetClassNameW(w, kind, ARRAYSIZE(kind)))
+        return TRUE;
+    BOOL heading = !_wcsicmp(kind, L"Static");
+    BOOL button = !_wcsicmp(kind, L"Button");
+    if (!heading && !button) return TRUE;
+
     WCHAR label[128];
-    DWORD_PTR length=0;
+    DWORD_PTR length = 0;
     // GetWindowText cannot read another process's child controls.
-    if (IsWindowVisible(w) && SendMessageTimeoutW(w,WM_GETTEXT,128,(LPARAM)label,SMTO_ABORTIFHUNG,250,&length)
-        && length && !wcscmp(label,L"我的设备 ›")) page=TRUE;
-    return !page;
+    if (SendMessageTimeoutW(w, WM_GETTEXT, ARRAYSIZE(label), (LPARAM)label, SMTO_ABORTIFHUNG, 250, &length)
+        && length) {
+        if (heading && !wcscmp(label, L"传输记录")) controls->heading = TRUE;
+        if (button && !wcscmp(label, L"我的设备")) controls->devices = TRUE;
+    }
+    return !(controls->heading && controls->devices);
 }
 static BOOL CALLBACK find_windows(HWND w, LPARAM unused) {
     (void)unused;
@@ -26,8 +42,11 @@ static BOOL CALLBACK find_windows(HWND w, LPARAM unused) {
     if (pid==target && GetClassNameW(w,text,256)) {
         if (!wcscmp(text,L"Shiguang.Controller")) controller=w;
         if (!wcscmp(text,L"#32768") && IsWindowVisible(w)) popup=w;
-        if (IsWindowVisible(w) && GetWindowTextW(w,text,256) && !wcscmp(text,L"拾光截图 · 设置"))
-            EnumChildWindows(w, transfer_controls, 0);
+        if (IsWindowVisible(w) && !IsIconic(w) && GetWindowTextW(w,text,256) && !wcscmp(text,L"拾光截图")) {
+            TransferControls controls = {0};
+            EnumChildWindows(w, transfer_controls, (LPARAM)&controls);
+            if (controls.heading && controls.devices) page = TRUE;
+        }
     }
     return TRUE;
 }

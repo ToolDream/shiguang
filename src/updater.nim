@@ -292,12 +292,13 @@ proc requestRestart*(u: var Updater; safeToExit: bool;
   u.queued = false
   u.view.phase = upRestarting
   u.view.error = ""
+  u.view.failure = ufNone
   true
 
-proc restartFailed*(u: var Updater; error: string) =
+proc restartFailed*(u: var Updater; error: string; failure = ufNone) =
   if u.view.phase == upRestarting:
     u.clearRound()                     # never retry the helper once per tick
     u.view.result = rrInstallFailed
     u.view.phase = upReady
     u.view.error = error
-    u.view.failure = ufNone
+    u.view.failure = failure

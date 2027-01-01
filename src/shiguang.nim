@@ -346,7 +346,9 @@ proc attemptAutomaticUpdate*(): bool =
   if sg_update_can_restart() == 0: return false
   if requestUpdateRestart(): return true
   if updateSnapshot().result == rrInstallFailed:
-    sg_update_notice(newWideCString("自动更新未能启动，可稍后在设置或托盘手动重启更新。"))
+    let reason = checkFailureText(updateSnapshot().failure)
+    sg_update_notice(newWideCString(if reason.len != 0: reason
+      else: "自动更新未能启动，可稍后在设置或托盘手动重启更新。"))
   false
 
 proc currentSelectPopupColors(): SelectPopupColors {.raises: [].} =
@@ -442,8 +444,13 @@ proc runSettingsHost(background, confirming: bool): int =
       of uaCheck: checkForUpdates()
       of uaCancelAutoInstall: cancelUpdateAutoInstall()
     if action == uaRestart and accepted: return
+    let snapshot = updateSnapshot()
+    if action == uaRestart and not busy and snapshot.result == rrInstallFailed and
+        checkFailureText(snapshot.failure).len != 0:
+      if fromTray: sg_update_notice(newWideCString(checkFailureText(snapshot.failure)))
+      return
     let feedback = updateActionFeedback(action, accepted, busy)
-    applyUpdate(updateSnapshot(), some(feedback))
+    applyUpdate(snapshot, some(feedback))
     if fromTray and feedback.message.len > 0: sg_update_notice(newWideCString(feedback.message))
   proc finishRecording(chord: uint32) {.raises: [].} =
     if recordKey == nil: return

@@ -444,7 +444,7 @@ block:
   # A blocked round states its structured reason on the page: the English
   # diagnostic in `error` never decides or supplies this text.
   var reasons: seq[string]
-  for (failure, needle) in [(ufInstalledInventory, "退出并完整解压官方便携包"),
+  for (failure, needle) in [(ufInstalledInventory, "解压到新目录运行"),
                             (ufInstalledIo, "目录权限"),
                             (ufNetwork, "网络"), (ufRemoteSignature, "签名"),
                             (ufPersistence, "没有开始")]:
@@ -463,6 +463,15 @@ block:
     reasons.add(find(v, "update-candidate").text)
     discard checkCapabilities(mount(v), win32, strict)
     requireSettingsGeometry(v)
+    if failure in {ufInstalledInventory, ufInstalledIo}:
+      blocked.phase = upDownloadFailed
+      blocked.result = rrDownloadFailed
+      let failed = render(blocked)
+      doAssert find(failed, "update-status").text == "暂时无法安装更新"
+      doAssert find(failed, "update-candidate").text.contains(needle)
+      if failure == ufInstalledInventory:
+        doAssert "github.com/ToolDream/shiguang/releases" in find(failed, "update-candidate").text
+      requireSettingsGeometry(failed)
   for i in 1 ..< reasons.len:
     doAssert reasons[i] != reasons[0] and reasons[i] != reasons[i - 1]
   # A blocking reason stays visible beside an older verified stage, which can only
@@ -475,10 +484,19 @@ block:
   blockedCached.failure = ufInstalledInventory
   let blockedCachedView = render(blockedCached)
   doAssert find(blockedCachedView, "update-candidate").text.contains(
-    "退出并完整解压官方便携包")
+    "解压到新目录运行")
   doAssert find(blockedCachedView, "update-action").text == "重启更新"
   discard checkCapabilities(mount(blockedCachedView), win32, strict)
   requireSettingsGeometry(blockedCachedView)
+  for (failure, needle) in [(ufInstalledInventory, "解压到新目录运行"), (ufInstalledIo, "目录权限")]:
+    blockedCached.result = rrInstallFailed
+    blockedCached.failure = failure
+    let invalidated = render(blockedCached)
+    doAssert find(invalidated, "update-status").text == "暂时无法安装更新"
+    doAssert needle in find(invalidated, "update-candidate").text
+    doAssert find(invalidated, "update-action").text == "重启更新"
+    doAssert find(invalidated, "update-cancel") == nil
+    requireSettingsGeometry(invalidated)
   var upToDate = engine.snapshot
   upToDate.phase = upIdle
   upToDate.result = rrUpToDate

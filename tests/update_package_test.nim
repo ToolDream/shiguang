@@ -1,4 +1,4 @@
-import std/[os, tempfiles, unittest]
+import std/[os, strutils, tempfiles, unittest]
 import ../src/[update_package, update_policy]
 import update_package_fixture
 
@@ -77,3 +77,23 @@ suite "signed update package":
     check not dirExists(stage)
     stagePackage(m, RollingBZip, stage, RollingKey)
     check readFile(stage / InventoryName) == RollingBInventory
+
+  test "embedded ownership binds the running build and cannot substitute for release or inventory":
+    let prior = embeddedPrior(SecondManifest, "", "")
+    let old = verifyInventory(ReaderKey, FirstInventory, FirstSignature)
+    let next = verifyPrior(ReaderKey, prior.body, prior.signature)
+    check next.build.order == 2
+    let files = installedInventory(ReaderKey, prior.body, prior.signature, next.build)
+    check files.len == 4
+    check UpdateFile(name: HelperName, size: 13, digest: digest("second helper")) in files
+    expect ValueError:
+      discard installedInventory(ReaderKey, prior.body, prior.signature, old.build)
+    expect ValueError:
+      discard verifyInventory(ReaderKey, prior.body, prior.signature)
+    expect ValueError:
+      discard verifyManifest(ReaderKey, prior.body, prior.signature)
+    for malformed in ["", "{}", SecondManifest.replace(":", ": "), SecondManifest & " ",
+        SecondManifest.replace("fixture", "changed"), SecondManifest.replace("c2hp", "    ")]:
+      expect ValueError:
+        let bad = embeddedPrior(malformed, "", "")
+        discard verifyPrior(ReaderKey, bad.body, bad.signature)

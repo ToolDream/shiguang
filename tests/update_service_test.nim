@@ -22,6 +22,19 @@ proc fetch(url: string; limit, ms: int): string {.gcsafe.} =
     result = if corrupt: RollingAZip else: RollingBZip
   else: raise newException(IOError, "unexpected endpoint")
 
+var
+  changedRecord: Atomic[bool]
+  zipRequests: Atomic[int]
+
+proc retryFetch(url: string; limit, ms: int): string {.gcsafe.} =
+  if url.endsWith(UpdateZip):
+    discard zipRequests.fetchAdd(1)
+  elif changedRecord.load():
+    let marker = "<!-- shiguang-update-v2 " & encode(RollingMixedManifest) & " " & RollingMixedSig & " -->"
+    return $(%* [{"tag_name": DevTag, "draft": false, "prerelease": true,
+      "body": marker, "assets": [{"name": UpdateZip}]}])
+  fetch(url, limit, ms)
+
 proc neverFetch(url: string; limit, ms: int): string {.gcsafe.} =
   raise newException(IOError, "unexpected network call")
 
@@ -116,6 +129,10 @@ proc waitPhase(s: UpdateService; phase: UpdatePhase) =
 
 let current = UpdateBuild(order: 41, revision: "fedcba9876543210fedcba9876543210fedcba98", version: "dev-fedcba987654", channel: ucTest)
 
+proc installA(dir: string) =
+  let manifest = verifyManifest(RollingKey, RollingAManifest, RollingASignature)
+  stagePackage(manifest, RollingAZip, dir / "app", RollingKey)
+
 suite "background update service":
   test "missing trust bridge reports failure without contacting the source":
     let dir = createTempDir("sg-update-service-", "")
@@ -129,9 +146,8 @@ suite "background update service":
   test "stale source data cannot reach ready; verified retry exposes a single stage":
     let dir = createTempDir("sg-update-service-", "")
     defer: removeDir(dir)
-    writeFile(dir / InventoryName, RollingAInventory)
-    writeFile(dir / InventoryProof, RollingAInventoryProof)
-    let service = newUpdateService(dir, current, RollingKey, fetch, dir)
+    installA(dir)
+    let service = newUpdateService(dir, current, RollingKey, fetch, dir / "app")
     defer: service.close()
     check service.setAutoDownload(false)
     service.tick(100000)
@@ -174,9 +190,8 @@ suite "release discovery":
     scenario = dsShortSigned
     let dir = createTempDir("sg-update-discovery-", "")
     defer: removeDir(dir)
-    writeFile(dir / InventoryName, RollingAInventory)
-    writeFile(dir / InventoryProof, RollingAInventoryProof)
-    let service = newUpdateService(dir, current, RollingKey, scripted, dir)
+    installA(dir)
+    let service = newUpdateService(dir, current, RollingKey, scripted, dir / "app")
     defer: service.close()
     check service.setAutoDownload(false)
     service.tick(100000)
@@ -201,9 +216,8 @@ suite "release discovery":
     scenario = dsFullTest
     let dir = createTempDir("sg-update-discovery-", "")
     defer: removeDir(dir)
-    writeFile(dir / InventoryName, RollingAInventory)
-    writeFile(dir / InventoryProof, RollingAInventoryProof)
-    let service = newUpdateService(dir, current, RollingKey, scripted, dir)
+    installA(dir)
+    let service = newUpdateService(dir, current, RollingKey, scripted, dir / "app")
     defer: service.close()
     check service.setAutoDownload(false)
     service.tick(100000)
@@ -237,8 +251,43 @@ suite "release discovery":
     check service.snapshot.error.len == 0
     check service.snapshot.candidate.isNone
 
+  test "same build with a different signed record revokes the round even without a stage":
+    for staged in [false, true]:
+      let dir = createTempDir("sg-retry-record-", "")
+      defer: removeDir(dir)
+      installA(dir)
+      let service = newUpdateService(dir, current, RollingKey, retryFetch, dir / "app")
+      defer: service.close()
+      zipRequests.store(0)
+      changedRecord.store(false)
+      corrupt = not staged
+      check service.checkNow(100000)
+      service.waitPhase(if staged: upReady else: upDownloadFailed)
+      corrupt = false
+      changedRecord.store(true)
+      check service.checkNow(100001)
+      service.waitPhase(if staged: upReady else: upDownloadFailed)
+      check service.snapshot.result == rrCheckFailed
+      check service.snapshot.failure == ufRemoteSignature
+      check not service.snapshot.autoInstall
+      check not service.installDue(200)
+      check zipRequests.load() == 1
+      if staged:
+        writeFile(dir / "app" / HelperName, "changed")
+        check service.beginRestart(true).isNone
+        check service.snapshot.failure == ufInstalledInventory
+        writeFile(dir / "app" / HelperName, "old helper")
+      else:
+        check service.beginRestart(true).isNone
+      changedRecord.store(false)
+      check service.checkNow(100002)
+      service.waitPhase(upReady)
+      check service.snapshot.installReady
+      check zipRequests.load() == (if staged: 1 else: 2)
+      check service.beginRestart(true).get.manifestBody == RollingBManifest
+
 suite "running release inventory":
-  test "missing or forged local installed inventory blocks updates without using an old release":
+  test "discovery and a complete download precede the local ownership check":
     for content in ["", RollingBInventory]:
       let dir = createTempDir("sg-update-prior-", "")
       defer: removeDir(dir)
@@ -247,19 +296,32 @@ suite "running release inventory":
         writeFile(dir / InventoryProof, RollingAInventoryProof)
       let service = newUpdateService(dir, current, RollingKey, fetch, dir)
       defer: service.close()
+      check service.setAutoDownload(false)
       service.tick(100000)
-      service.waitPhase(upCheckFailed)
-      check service.snapshot.candidate.isNone
-      check not service.download()
+      service.waitPhase(upAvailable)
+      check service.snapshot.candidate.isSome
+      corrupt = true
+      check service.download()
+      service.waitPhase(upDownloadFailed)
+      check RollingAZip.len > RollingBZip.len
+      check service.snapshot.failure == ufNetwork  # size limit before local ownership
+      check service.checkNow(100001)  # same record, still no verified stage
+      service.waitPhase(upDownloadFailed)
+      check service.snapshot.failure == ufNetwork
+      corrupt = false
+      check service.download()
+      service.waitPhase(upDownloadFailed)
+      check service.snapshot.failure == ufInstalledInventory
+      check service.beginRestart(true).isNone
 
-suite "blocked check reasons":
+suite "blocked round reasons":
   test "a bare portable directory reports its missing or unverifiable inventory":
     scenario = dsShortSigned
     # A repacked directory that kept only the executables, or kept unusable
     # proof, can never authorize a file replacement; each case must block with
     # the local inventory reason instead of a network or signature verdict.
     for (body, proof) in [("", ""), (RollingAInventory, ""), ("", RollingAInventoryProof),
-                          (RollingBInventory, RollingAInventoryProof)]:
+                          (RollingBInventory, RollingAInventoryProof), (RollingBInventory, RollingBInventoryProof)]:
       let dir = createTempDir("sg-update-bare-", "")
       defer: removeDir(dir)
       writeFile(dir / AppName, "app")
@@ -270,12 +332,12 @@ suite "blocked check reasons":
       defer: service.close()
       check service.setAutoDownload(false)
       check service.checkNow(100000)
-      service.waitPhase(upCheckFailed)
+      service.waitPhase(upDownloadFailed)
       check service.snapshot.failure == ufInstalledInventory
-      check service.snapshot.result == rrCheckFailed
-      check service.snapshot.candidate.isNone
-      check service.snapshot.error.len != 0      # diagnostic stays available
-      check not service.download()
+      check service.snapshot.result == rrDownloadFailed
+      check service.snapshot.candidate.isSome
+      check service.snapshot.error.len != 0
+      check not service.snapshot.autoInstall
       check service.beginRestart(true).isNone
 
   test "an inaccessible inventory path blocks updates with a file access reason":
@@ -287,10 +349,10 @@ suite "blocked check reasons":
     let service = newUpdateService(dir, current, RollingKey, scripted, blocked)
     defer: service.close()
     check service.checkNow(100000)
-    service.waitPhase(upCheckFailed)
+    service.waitPhase(upDownloadFailed)
     check service.snapshot.failure == ufInstalledIo
-    check service.snapshot.candidate.isNone
-    check not service.download()
+    check service.snapshot.candidate.isSome
+    check not service.snapshot.autoInstall
     check service.beginRestart(true).isNone
 
   test "an unreachable source and a refused signature are different reasons":
@@ -368,9 +430,8 @@ suite "explicit update rounds":
   test "check now downloads, verifies and arms exactly one restart":
     let dir = createTempDir("sg-update-manual-", "")
     defer: removeDir(dir)
-    writeFile(dir / InventoryName, RollingAInventory)
-    writeFile(dir / InventoryProof, RollingAInventoryProof)
-    let service = newUpdateService(dir, current, RollingKey, fetch, dir)
+    installA(dir)
+    let service = newUpdateService(dir, current, RollingKey, fetch, dir / "app")
     defer: service.close()
     check service.setAutoDownload(false)
     check service.checkNow(100000)
@@ -390,9 +451,8 @@ suite "explicit update rounds":
   test "cancelling before the result lands leaves the stage manual":
     let dir = createTempDir("sg-update-manual-", "")
     defer: removeDir(dir)
-    writeFile(dir / InventoryName, RollingAInventory)
-    writeFile(dir / InventoryProof, RollingAInventoryProof)
-    let service = newUpdateService(dir, current, RollingKey, fetch, dir)
+    installA(dir)
+    let service = newUpdateService(dir, current, RollingKey, fetch, dir / "app")
     defer: service.close()
     check service.setAutoDownload(false)
     check service.checkNow(100000)
@@ -412,9 +472,8 @@ suite "explicit update rounds":
     scenario = dsShortSigned
     let dir = createTempDir("sg-update-manual-", "")
     defer: removeDir(dir)
-    writeFile(dir / InventoryName, RollingAInventory)
-    writeFile(dir / InventoryProof, RollingAInventoryProof)
-    let service = newUpdateService(dir, current, RollingKey, scripted, dir)
+    installA(dir)
+    let service = newUpdateService(dir, current, RollingKey, scripted, dir / "app")
     defer: service.close()
     check service.setAutoDownload(false)
     check service.checkNow(100000)
@@ -432,9 +491,8 @@ suite "explicit update rounds":
     scenario = dsShortSigned
     let dir = createTempDir("sg-update-verify-", "")
     defer: removeDir(dir)
-    writeFile(dir / InventoryName, RollingAInventory)
-    writeFile(dir / InventoryProof, RollingAInventoryProof)
-    let service = newUpdateService(dir, current, RollingKey, scripted, dir)
+    installA(dir)
+    let service = newUpdateService(dir, current, RollingKey, scripted, dir / "app")
     defer: service.close()
     check service.setAutoDownload(false)
     check service.checkNow(100000)
@@ -456,9 +514,8 @@ suite "explicit update rounds":
     scenario = dsShortSigned
     let dir = createTempDir("sg-update-window-", "")
     defer: removeDir(dir)
-    writeFile(dir / InventoryName, RollingAInventory)
-    writeFile(dir / InventoryProof, RollingAInventoryProof)
-    let service = newUpdateService(dir, current, RollingKey, scripted, dir)
+    installA(dir)
+    let service = newUpdateService(dir, current, RollingKey, scripted, dir / "app")
     defer: service.close()
     check service.setAutoDownload(false)
     check service.checkNow(100000)
@@ -480,11 +537,14 @@ suite "newer candidate replaces the ready stage":
     for explicit in [true, false]:
       let dir = createTempDir("sg-update-replace-", "")
       defer: removeDir(dir)
-      let installed = UpdateBuild(order: 1, revision: "installed", version: "v0.0.1",
-        channel: ucTest)
+      let installed = verifyInventory(ReaderKey, FirstInventory, FirstSignature).build
+      for (name, bytes) in [(AppName, "fixture exe"), (HelperName, "first helper"),
+          (Checksums, "sums"), (BuildManifest, "{\"fixture\":true}"),
+          (InventoryName, FirstInventory), (InventoryProof, FirstSignature)]:
+        writeFile(dir / name, bytes)
       let cached = UpdateBuild(order: 3, revision: "cached", version: "dev-cached",
         channel: ucTest)
-      let service = newUpdateService(dir, installed, RollingKey, neverFetch)
+      let service = newUpdateService(dir, installed, ReaderKey, neverFetch, dir)
       defer: service.close()
       check service.setAutoDownload(false)
       # A previous round verified the cached identity and left a stage behind.

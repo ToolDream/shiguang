@@ -87,11 +87,6 @@ proc autoInstallDue*(): bool =
   try: result = service.installDue(getMonoTime().ticks div 1_000_000_000)
   except CatchableError as e: bridgeError = e.msg
 
-proc persistPrepared(path, expected: string) =
-  let existing = readBounded(path, expected.len, missing = true)
-  if existing == "": writeDurable(path, expected)
-  elif existing != expected: raise newException(ValueError, "prepared update metadata changed")
-
 proc copyAndLaunch(root, install: string; staged: StagedUpdate) =
   if launchGate == 0: raise newException(IOError, "update start gate not held")
   let pin = pinUpdateDir(root)
@@ -100,15 +95,7 @@ proc copyAndLaunch(root, install: string; staged: StagedUpdate) =
     staged.priorSignature, installedBuild())
   let bytes = checkedHelper(install / HelperName, inventory)
   let helper = root / HelperName
-  if fileExists(helper):
-    if checkedHelper(helper, inventory) != bytes:
-      raise newException(ValueError, "staged update helper was modified")
-  elif symlinkExists(helper) or dirExists(helper):
-    raise newException(ValueError, "update helper path is already occupied")
-  else:
-    writeDurable(helper, bytes)
-  persistPrepared(root / PreparedPrior, staged.priorBody)
-  persistPrepared(root / PreparedPriorSignature, staged.priorSignature)
+  writeDurable(helper, bytes)
   let filePin = holdHelper(helper, bytes)
   defer: closeUpdateHandle(filePin)
   if runHelper(newWideCString(helper), newWideCString(root), newWideCString(install),
@@ -118,15 +105,23 @@ proc copyAndLaunch(root, install: string; staged: StagedUpdate) =
 proc restartForUpdate*(safeToExit: bool): bool =
   if service == nil: return false
   let stage = service.beginRestart(safeToExit)
-  if stage.isNone: return false
+  if stage.isNone:
+    notify()
+    return false
   try:
     let app = updateAppFile()
     if app.extractFilename().toLowerAscii() != AppName:
       raise newException(ValueError, "the portable executable must retain its original file name")
-    let work = stage.get.directory.parentDir
-    persistPrepared(work / PreparedManifest, stage.get.manifestBody)
-    persistPrepared(work / PreparedSignature, stage.get.signature)
-    copyAndLaunch(work, app.parentDir, stage.get)
+    let update = stage.get
+    let pin = pinUpdateDir(update.directory.parentDir)
+    defer: unpinUpdateDir(pin)
+    let work = prepareHandoff(update.directory, update.manifestBody, update.signature,
+      update.priorBody, update.priorSignature)
+    try:
+      copyAndLaunch(work, app.parentDir, update)
+    except CatchableError:
+      removeDir(work)
+      raise
     result = true
   except CatchableError as e:
     service.restartFailed(e.msg)

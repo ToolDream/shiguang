@@ -20,6 +20,7 @@ EMBEDDED = {INVENTORY, PROOF}
 FIXED = "shiguang-windows-x64.zip"
 DEV_TAG = "dev-latest"
 NOTE = "<!-- shiguang-update-v2 "
+OWNERSHIP_PREFIX = b'{"update_proof":"'
 SHA = r"[0-9a-f]{40}"
 SEMVER = r"v(?:0|[1-9][0-9]{0,9})(?:\.(?:0|[1-9][0-9]{0,9})){2}"
 ZIP_LIMIT = 64 * 1024 * 1024
@@ -143,6 +144,32 @@ def entries(payload):
     return [f"{n}|{len(b)}|{digest(b)}" for n, b in sorted(payload.items())]
 
 
+def ownership_header(identity, payload):
+    files = {n: b for n, b in payload.items() if n != MANIFEST}
+    return body_bytes(["shiguang-ownership/1", *identity, *entries(files), ""])
+
+
+def with_ownership(public, identity, payload, sign):
+    # Sign the exact original JSON, including whitespace. The outer v1 inventory
+    # then signs the resulting file like any other, including for older clients.
+    raw = payload[MANIFEST]
+    require(raw.startswith(b"{") and "update_proof" not in json.loads(raw), "invalid build manifest")
+    header = ownership_header(identity, payload)
+    message = header + raw
+    proof = sign(message)
+    check_signature(public, message, proof)
+    return OWNERSHIP_PREFIX + base64.b64encode(header) + b"." + proof.encode("ascii") + b'",' + raw[1:]
+
+
+def original_manifest(data):
+    if not data.startswith(OWNERSHIP_PREFIX):
+        require("update_proof" not in json.loads(data), "noncanonical embedded proof")
+        return data, None
+    field, tail = data[len(OWNERSHIP_PREFIX):].split(b'",', 1)
+    header, proof = field.split(b".")
+    return b"{" + tail, (header, proof.decode("ascii"))
+
+
 def record(public, note, expected_tag=None):
     require(note.startswith(NOTE) and note.endswith(" -->"), "not a v2 update record")
     encoded, signature = note[len(NOTE):-4].split(" ")
@@ -177,8 +204,13 @@ def verify_final(path, public, note, expected_tag=None):
     require(inventory == body_bytes(["shiguang-inventory/1", *r["identity"], *entries(payload)]),
             "embedded signed inventory disagrees with ZIP")
     check_signature(public, inventory, proof)
+    original, embedded = original_manifest(payload[MANIFEST])
+    if embedded is not None:
+        header = ownership_header(r["identity"], payload)
+        require(embedded[0] == base64.b64encode(header), "embedded ownership disagrees with ZIP")
+        check_signature(public, header + original, embedded[1])
     # The run belongs to these signed bytes, not to the process resuming publication.
-    run = json.loads(payload[MANIFEST]).get("run")
+    run = json.loads(original).get("run")
     if isinstance(run, str) and re.fullmatch(rf"https://github\.com/{REPO}/actions/runs/[1-9][0-9]*", run):
         r["run"] = run
     return r
@@ -209,7 +241,6 @@ def seal(a):
             and build["update_public_key"] == public, "packaged identity disagrees with signing inputs")
     identity = [a.repo, "windows-x64", "test" if a.mode == "dev" else "stable",
                 a.tag, a.order, a.commit]
-    inventory = body_bytes(["shiguang-inventory/1", *identity, *entries(payload)])
     with tempfile.TemporaryDirectory(prefix="sg-update-sign-") as directory:
         path = Path(directory) / "key"
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -221,6 +252,8 @@ def seal(a):
             return signature_rs(openssl("dgst", "-sha256", "-sign", str(path), data=body))
         if a.linux_dir:
             (a.output.parent / "linux-note").write_text(signed_note(linux_build, linux_files, sign))
+        payload[MANIFEST] = with_ownership(public, identity, payload, sign)
+        inventory = body_bytes(["shiguang-inventory/1", *identity, *entries(payload)])
         payload[INVENTORY] = inventory
         payload[PROOF] = sign(inventory).encode("ascii")
         write_zip(payload, a.output, final=True)

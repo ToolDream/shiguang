@@ -10,7 +10,7 @@ import tempfile
 from zipfile import ZipFile
 
 from update_release import DEV_TAG, FIXED, NOTE, REPO, SHA, ZIP_LIMIT, EMBEDDED
-from update_release import digest, inspect, record, require, verify_final
+from update_release import MANIFEST, digest, inspect, original_manifest, record, require, verify_final
 from update_rolling import BACKUP, STAGED, linux, previous, publish, staged
 from linux_assets import ARCH, DEB, PORTABLE, LINUX, attach, check_dist, legacy_names, version
 
@@ -165,7 +165,10 @@ def upload_asset(item, path, packages):
 
 
 def payload_matches(path, raw):
-    return {n: b for n, b in inspect(path, final=True).items() if n not in EMBEDDED} == inspect(raw)
+    # verify_final has authenticated the prefix. Compare the remaining input byte-for-byte.
+    payload = {n: b for n, b in inspect(path, final=True).items() if n not in EMBEDDED}
+    payload[MANIFEST], _ = original_manifest(payload[MANIFEST])
+    return payload == inspect(raw)
 
 
 def legacy_record(note, tag=None):

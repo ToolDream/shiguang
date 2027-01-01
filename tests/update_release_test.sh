@@ -108,4 +108,25 @@ fi
 if SG_UPDATE_PUBLIC_KEY="$public" python3 "$producer" verify final/shiguang-windows-x64.zip note v1.2.3; then
   echo "test record incorrectly authorized formal tag"; exit 1
 fi
-"$client" "$public" note final/shiguang-windows-x64.zip "$d/stage"
+# A second real signed release changes the helper and adds a previously unowned DLL.
+next=fedcba9876543210fedcba9876543210fedcba98
+printf 'next app' >pkg/shiguang.exe
+printf 'next helper' >pkg/shiguang-updater.exe
+printf 'new library' >pkg/new.dll
+(cd pkg && sha256sum *.exe *.dll >SHA256SUMS.txt)
+python3 - "$next" <<'GEN'
+import hashlib
+import json
+from pathlib import Path
+import sys
+path = Path("pkg/BUILD-MANIFEST.json")
+build = json.loads(path.read_bytes())
+build.update(commit=sys.argv[1], ref_object=sys.argv[1], update_order="43", update_tag="dev-" + sys.argv[1][:12],
+             files=[dict(name=f.name, size=f.stat().st_size, sha256=hashlib.sha256(f.read_bytes()).hexdigest())
+                    for f in sorted(path.parent.iterdir()) if f != path])
+path.write_text(json.dumps(build, indent=2) + "\n")
+GEN
+python3 "$producer" pack pkg raw-next.zip
+SG_UPDATE_PUBLIC_KEY="$public" SG_UPDATE_SIGNING_KEY="$(cat "$d/fixture.pem")" \
+  python3 "$producer" sign raw-next.zip next.zip dev ToolDream/shiguang "dev-${next:0:12}" "$next" 43 > next-note
+"$client" "$public" note final/shiguang-windows-x64.zip "$d/stage" next-note next.zip

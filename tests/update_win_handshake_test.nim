@@ -1,5 +1,5 @@
 import std/[os, strutils, tempfiles, unittest]
-import ../src/[update_install, update_windows]
+import ../src/[update_install, update_package, update_windows]
 import update_package_fixture
 
 proc removeFixtureDir(path: WideCString): int32
@@ -153,3 +153,26 @@ suite "Windows updater startup confirmation":
     check not fileExists(root / "shiguang.exe")
     ensureRecoveryEntry(root, "would not replace existing", RollingAInventory, RollingAInventoryProof, RollingKey)
     check readFile(root / RecoveryDir / RecoveryExe) == "old helper"
+
+  test "a legacy recovery reader is upgraded only before an embedded-proof transaction":
+    let dir = createTempDir("sg-reader-", "")
+    defer: removeDir(dir)
+    let recovery = dir / RecoveryDir
+    ensureRecoveryEntry(dir, "first helper", FirstInventory, FirstSignature, ReaderKey)
+    let next = embeddedPrior(SecondManifest, "", "")
+    createDir(dir / JournalName)
+    expect ValueError:
+      ensureRecoveryEntry(dir, "second helper", next.body, next.signature, ReaderKey)
+    removeDir(dir / JournalName)
+    expect ValueError:
+      ensureRecoveryEntry(dir, "changed helper", next.body, next.signature, ReaderKey)
+    check readFile(recovery / RecoveryExe) == "first helper"
+    ensureRecoveryEntry(dir, "second helper", next.body, next.signature, ReaderKey)
+    checkRecoveryEntry(recovery, ReaderKey)
+    check readFile(recovery / RecoveryExe) == "second helper"
+    check readFile(recovery / PreparedPrior) == next.body
+    var retained = false
+    for old in walkDirs(dir / ".sg-recovery-previous-*"):
+      checkRecoveryEntry(old / RecoveryDir, ReaderKey)
+      retained = readFile(old / RecoveryDir / RecoveryExe) == "first helper"
+    check retained

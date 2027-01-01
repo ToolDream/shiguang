@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from update_rolling import publish, FIXED, BACKUP, STAGED
 from update_publish import DEV_TAG, LEGACY, NOTE, OWNER, Rolling, checksums, download_notes, formal
 from update_release import FILES, MANIFEST, REPO, digest, openssl, seal, verify_final, write_zip
-from update_publish import legacy_record, select_development, verify_legacy_asset
+from update_publish import legacy_record, payload_matches, select_development, verify_legacy_asset
 from linux_assets import LINUX, names, signed_note
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
@@ -505,6 +505,17 @@ class RunOwnershipTests(unittest.TestCase):
             seal(SimpleNamespace(zip=raw, output=path, mode="dev", repo=REPO,
                                  commit=commit, tag=tag, order=str(n), linux_dir=None))
         return dict(verify_final(path, self.public, out.getvalue().strip(), DEV_TAG), path=path)
+
+    def test_publication_requires_exact_input_including_manifest_whitespace(self):
+        published = self.signed(1, RUNS + "1")["path"]
+        raw = self.root / "raw-1"
+        self.assertTrue(payload_matches(published, raw))
+        with ZipFile(raw) as archive:
+            payload = {name: archive.read(name) for name in archive.namelist()}
+        payload[MANIFEST] += b" "
+        changed = self.root / "changed"
+        write_zip(payload, changed)
+        self.assertFalse(payload_matches(published, changed))
 
     def test_missing_or_untrusted_manifest_run_never_uses_publisher_run(self):
         invalid = (None, 26, RUNS + "0", RUNS + "026", RUNS + "26?x", RUNS + "26\n",

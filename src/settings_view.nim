@@ -153,7 +153,7 @@ func checkFailureText*(failure: UpdateFailure): string =
   case failure
   of ufNone: ""
   of ufInstalledInventory:
-    "当前安装缺少或无法验证更新签名，请退出并完整解压官方便携包。"
+    "无法验证当前安装。请到 github.com/ToolDream/shiguang/releases 下载 Windows 完整包，解压到新目录运行。"
   of ufInstalledIo: "无法读取当前安装的更新文件，请检查目录权限和文件占用后重试。"
   of ufNetwork: "无法连接更新服务器或响应异常，请检查网络后重试。"
   of ufRemoteSignature: "符合条件的更新包未通过签名验证，本次没有安装任何更新。"
@@ -273,9 +273,14 @@ proc updatePage(update: UpdateUi): seq[Node] =
     of upDownloading:
       ("正在下载并验证",
        (if snapshot.autoInstall: "下载会继续；取消只停止自动重启。" else: ""))
-    of upDownloadFailed: ("下载未成功", "可以重试下载。")
+    of upDownloadFailed:
+      if snapshot.failure in {ufInstalledInventory, ufInstalledIo}:
+        ("暂时无法安装更新", checkFailureText(snapshot.failure))
+      else: ("下载未成功", "可以重试下载。")
     of upReady:
-      ("新版本已就绪", (if waiting: "已下载，完成当前操作后自动安装。" else: "重启后生效"))
+      if snapshot.failure in {ufInstalledInventory, ufInstalledIo}:
+        ("暂时无法安装更新", "")
+      else: ("新版本已就绪", (if waiting: "已下载，完成当前操作后自动安装。" else: "重启后生效"))
     of upRestarting: ("正在准备重启", "")
   # The round's own outcome stays visible next to a cached ready stage and is never
   # hidden by the old candidate; it comes first so a long identity cannot truncate it.
@@ -283,7 +288,10 @@ proc updatePage(update: UpdateUi): seq[Node] =
     of rrCheckFailed:
       let reason = checkFailureText(snapshot.failure)
       "ⓘ  " & (if reason.len != 0: reason else: "本次检查未能完成，没有安装任何更新。")
-    of rrInstallFailed: "ⓘ  更新未能启动，已验证的安装包仍在，可稍后手动「重启更新」。"
+    of rrInstallFailed:
+      if snapshot.failure in {ufInstalledInventory, ufInstalledIo}:
+        "ⓘ  " & checkFailureText(snapshot.failure)
+      else: "ⓘ  更新未能启动，已验证的安装包仍在，可稍后手动「重启更新」。"
     of rrUpToDate: (if snapshot.phase == upIdle: "" else: "本次检查没有可安装的新版本。")
     else: ""
   var infoParts: seq[string]

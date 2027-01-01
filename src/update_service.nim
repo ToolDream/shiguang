@@ -21,15 +21,14 @@ type
     build*: UpdateBuild
   WorkerInput = object
     job: UpdateJob
+    hasStage: bool
     installed: UpdateBuild
     release: Release
-    prior: InventoryProofPair
     key, root, installedDir: string
     fetch: UpdateFetch
   WorkerResult = object
     job: UpdateJob
     release: Option[Release]
-    prior: InventoryProofPair
     stage: Option[StagedUpdate]
     error: string
     failure: UpdateFailure
@@ -42,7 +41,6 @@ type
     key, root, installedDir: string
     fetch: UpdateFetch
     release: Option[Release]
-    prior: InventoryProofPair
     staged: Option[StagedUpdate]
     mailbox: ptr WorkerMailbox
     worker: Thread[ptr WorkerMailbox]
@@ -161,13 +159,22 @@ proc discover(input: WorkerInput; deadline: MonoTime): Option[Release] =
     raise newException(UpdateSignatureError,
       "a qualifying update release failed signature or manifest verification")
 
-proc installedProof(input: WorkerInput): InventoryProofPair =
+proc installedProof(dir, key: string; installed: UpdateBuild; candidate: VerifiedManifest): InventoryProofPair =
   ## Missing or invalid trust material and file access failures both block installation.
   try:
-    let body = readBounded(input.installedDir / InventoryName, MaxManifestBytes, missing = true)
-    let proof = readBounded(input.installedDir / InventoryProof, 128, missing = true)
-    discard installedInventory(input.key, body, proof, input.installed)
-    result = (body, proof)
+    let body = readBounded(dir / InventoryName, MaxManifestBytes, missing = true)
+    let proof = readBounded(dir / InventoryProof, 128, missing = true)
+    if body != "" and proof != "":
+      if body.usesEmbeddedProof: raise newException(ValueError, "invalid inventory format")
+      result = (body, proof)
+    else:
+      let json = readBounded(dir / BuildManifest, MaxPriorBytes, missing = true)
+      result = embeddedPrior(json, body, proof)
+    let previous = installedInventory(key, result.body, result.signature, installed)
+    # Surface ownership failures while the old app is still running. The helper
+    # repeats the check when it actually makes the backups.
+    for entry in candidate.managedFiles:
+      discard ownedBytes(dir, entry.name, previous)
   except OSError, IOError:
     raise newException(UpdateLocalIoError, getCurrentExceptionMsg())
   except ValueError as e:
@@ -183,8 +190,12 @@ proc workerTurn(m: ptr WorkerMailbox) {.thread.} =
       if input.key.len != 128 or input.installed.order == 0:
         raise newException(ValueError, "update trust is not configured")
       outcome.release = discover(input, deadline)
-      if outcome.release.isSome:
-        outcome.prior = installedProof(input)
+      if outcome.release.isSome and input.release.body.len != 0 and
+          outcome.release.get.manifest.build == input.release.manifest.build:
+        if outcome.release.get.body != input.release.body:
+          raise newException(UpdateSignatureError, "signed update changed for the cached build")
+        if input.hasStage:
+          discard installedProof(input.installedDir, input.key, input.installed, input.release.manifest)
     of ujDownload:
       let release = input.release
       let manifest = release.manifest
@@ -193,9 +204,9 @@ proc workerTurn(m: ptr WorkerMailbox) {.thread.} =
       try:
         let stage = dir / "payload"
         stagePackage(manifest, bytes, stage, input.key)
+        discard installedProof(input.installedDir, input.key, input.installed, input.release.manifest)
         outcome.stage = some(StagedUpdate(directory: stage, build: manifest.build,
-          manifestBody: release.body, signature: release.signature,
-          priorBody: input.prior.body, priorSignature: input.prior.signature))
+          manifestBody: release.body, signature: release.signature))
       except CatchableError:
         removeDir(dir)
         raise
@@ -240,7 +251,6 @@ proc finish(s: UpdateService; r: WorkerResult) =
       if before != s.snapshot.candidate:
         s.dropStage()
         s.release = r.release
-        s.prior = r.prior
     of ujDownload:
       if r.stage.isSome:
         s.dropStage()
@@ -276,10 +286,9 @@ proc launch(s: UpdateService; job: UpdateJob) =
   s.mailbox.done.store(false, moRelaxed)  # explicit, before the worker exists
   s.mailbox.input.open(1)
   s.mailbox.output.open(1)
-  let input = WorkerInput(job: job, installed: s.snapshot.installed,
+  let input = WorkerInput(job: job, installed: s.snapshot.installed, hasStage: s.staged.isSome,
     key: s.key, root: s.root, fetch: s.fetch, installedDir: s.installedDir,
-    release: (if s.release.isSome: s.release.get else: default(Release)),
-    prior: s.prior)
+    release: (if s.release.isSome: s.release.get else: default(Release)))
   try:
     createThread(s.worker, workerTurn, s.mailbox)
   except CatchableError as e:
@@ -301,7 +310,6 @@ proc tick*(s: UpdateService; now, monotonicSeconds: int64) =
     s.policy.checkPersistenceFailed(error.msg)
     s.dropStage()
     s.release = none(Release)
-    s.prior = default(InventoryProofPair)
 
 proc tick*(s: UpdateService; now: int64) =
   s.tick(now, getMonoTime().ticks div 1_000_000_000)
@@ -355,11 +363,20 @@ proc installDue*(s: UpdateService; monotonicSeconds: int64): bool =
   s.policy.installDue(monotonicSeconds)
 
 proc beginRestart*(s: UpdateService; safeToExit: bool): Option[StagedUpdate] =
-  if s.closed or s.staged.isNone: return
-  let stage = s.staged.get
-  # The automatic path may only install the stage of the candidate this round verified.
-  if s.policy.requestRestart(safeToExit, some(stage.build)):
-    return s.staged
+  if s.closed or s.staged.isNone or s.release.isNone: return
+  var stage = s.staged.get
+  if not s.policy.requestRestart(safeToExit, some(stage.build)): return
+  # Only after the one-shot restart gate, never during idle/cancel-window ticks.
+  # This snapshot goes to the helper and must describe the files present now.
+  try:
+    let prior = installedProof(s.installedDir, s.key, s.snapshot.installed, s.release.get.manifest)
+    stage.priorBody = prior.body
+    stage.priorSignature = prior.signature
+    return some(stage)
+  except UpdateLocalInventoryError as e:
+    s.policy.restartFailed(e.msg, ufInstalledInventory)
+  except UpdateLocalIoError as e:
+    s.policy.restartFailed(e.msg, ufInstalledIo)
 
 proc restartFailed*(s: UpdateService; error: string) =
   s.policy.restartFailed(error)

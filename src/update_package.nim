@@ -1,5 +1,5 @@
 ## Only the signed manifest can authorize the exact archive and installed files.
-import std/[options, os, strutils, tables]
+import std/[algorithm, base64, options, os, strutils, tables]
 import update_policy
 
 {.compile: "update_crypto.c".}
@@ -24,6 +24,10 @@ type
 
 const
   MaxManifestBytes* = 16 * 1024
+  MaxPriorBytes* = 2 * MaxManifestBytes
+  EmbeddedPrefix = "{\"update_proof\":\""
+  OwnerDomain = "shiguang-ownership/1\n"
+  LocalDomain = "shiguang-local/1\n"
   MaxPackageBytes* = 64 * 1024 * 1024
   MaxEntries = 64
   UpdateRepo* = "ToolDream/shiguang"
@@ -91,9 +95,7 @@ func releaseTag*(m: VerifiedManifest): string =
 
 func hasInventory*(m: VerifiedManifest): bool = m.portable
 
-proc verifyRecord(publicKey, body, signature: string; inventory: bool): VerifiedManifest =
-  if not verifyUpdateSignature(publicKey, body, signature):
-    invalid("update manifest signature missing or invalid")
+proc parseRecord(body, signature: string; inventory: bool): VerifiedManifest =
   let lines = body.split('\n')
   let start = if inventory: 7 else: 9
   if lines.len < start + 4 or lines.len > start + MaxEntries + 1 or lines[^1] != "" or
@@ -145,15 +147,71 @@ proc verifyRecord(publicKey, body, signature: string; inventory: bool): Verified
   if result.portable:
     for name in [InventoryName, InventoryProof]:
       if name.toLowerAscii notin names: invalid("missing embedded update inventory")
-  if inventory:
-    result.entries.add(UpdateFile(name: InventoryName, size: body.len, digest: digest(body)))
-    result.entries.add(UpdateFile(name: InventoryProof, size: signature.len, digest: digest(signature)))
+
+proc fileEntry(name, bytes: string): UpdateFile =
+  UpdateFile(name: name, size: bytes.len, digest: digest(bytes))
 
 proc verifyManifest*(publicKey, body, signature: string): VerifiedManifest =
-  verifyRecord(publicKey, body, signature, false)
+  if not verifyUpdateSignature(publicKey, body, signature):
+    invalid("update manifest signature missing or invalid")
+  parseRecord(body, signature, false)
 
 proc verifyInventory*(publicKey, body, signature: string): VerifiedManifest =
-  verifyRecord(publicKey, body, signature, true)
+  if not verifyUpdateSignature(publicKey, body, signature):
+    invalid("update inventory signature missing or invalid")
+  result = parseRecord(body, signature, true)
+  result.entries.add(fileEntry(InventoryName, body))
+  result.entries.add(fileEntry(InventoryProof, signature))
+
+func usesEmbeddedProof*(body: string): bool = body.startsWith(LocalDomain)
+
+proc embeddedPrior*(json, inventory, proof: string): tuple[body, signature: string] =
+  ## Preserve the exact presence of each optional file for rollback. These two
+  ## observations can only narrow the signed ownership, never grant it.
+  let stop = json.find("\",", EmbeddedPrefix.len)
+  if not json.startsWith(EmbeddedPrefix) or stop < EmbeddedPrefix.len:
+    invalid("missing embedded ownership proof")
+  let fields = json[EmbeddedPrefix.len ..< stop].split('.')
+  if fields.len != 2 or fields[0].len mod 4 != 0 or
+      not fields[0].allCharsInSet({'A'..'Z', 'a'..'z', '0'..'9', '+', '/', '='}):
+    invalid("invalid embedded ownership proof")
+  let header = decode(fields[0])
+  if encode(header) != fields[0] or header.find("\n\n") != header.len - 2 or
+      not header.startsWith(OwnerDomain) or fields[1].len != 128:
+    invalid("invalid ownership header")
+  if proof != "" and (proof.len != 128 or not proof.allCharsInSet(Hex)):
+    invalid("invalid local inventory signature")
+  result.body = LocalDomain & (if inventory == "": "-" else: digest(inventory)) &
+    "\n" & (if proof == "": "-" else: proof) & "\n" & header & "{" & json[stop + 2 .. ^1]
+  result.signature = fields[1]
+
+proc verifyPrior*(key, body, signature: string): VerifiedManifest =
+  if not body.usesEmbeddedProof: return verifyInventory(key, body, signature)
+  let parts = body.split('\n', maxsplit = 3)
+  if parts.len != 4 or not parts[3].startsWith(OwnerDomain) or
+      not verifyUpdateSignature(key, parts[3], signature):
+    invalid("invalid installed ownership signature")
+  let message = parts[3]
+  let boundary = message.find("\n\n{")
+  if boundary < OwnerDomain.len: invalid("invalid signed build manifest")
+  let header = message[0 ..< boundary + 2]
+  let json = EmbeddedPrefix & encode(header) & "." & signature & "\"," & message[boundary + 3 .. ^1]
+  # Reconstruct the v1 bytes signed by the publisher, not a reserialized JSON object.
+  let lines = message[OwnerDomain.len ..< boundary].split('\n')
+  if lines.len < 9: invalid("incomplete signed build identity")
+  var files = lines[6 .. ^1]
+  files.add(BuildManifest & "|" & $json.len & "|" & digest(json))
+  files.sort(proc(a, b: string): int =
+    cmp(a.split('|', maxsplit = 1)[0], b.split('|', maxsplit = 1)[0]))
+  let inventory = "shiguang-inventory/1\n" & lines[0 ..< 6].join("\n") & "\n" & files.join("\n") & "\n"
+  result = parseRecord(inventory, signature, true)
+  result.signedBody = body
+  if parts[1] != "-":
+    if parts[1] != digest(inventory): invalid("changed installed inventory")
+    result.entries.add(fileEntry(InventoryName, inventory))
+  if parts[2] != "-":
+    if not verifyUpdateSignature(key, inventory, parts[2]): invalid("changed installed signature")
+    result.entries.add(fileEntry(InventoryProof, parts[2]))
 
 proc requireMatchingInventory*(m, inventory: VerifiedManifest) =
   if m.build != inventory.build or m.entries.len != inventory.entries.len:
@@ -162,7 +220,7 @@ proc requireMatchingInventory*(m, inventory: VerifiedManifest) =
     if entry notin inventory.entries: invalid("ZIP and inventory authorize different files")
 
 proc installedInventory*(key, body, signature: string; installed: UpdateBuild): seq[UpdateFile] =
-  let manifest = verifyInventory(key, body, signature)
+  let manifest = verifyPrior(key, body, signature)
   if manifest.build != installed: invalid("signed inventory is not for the running build")
   for entry in manifest.managedFiles: result.add(entry)
 

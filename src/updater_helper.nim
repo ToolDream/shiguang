@@ -9,10 +9,10 @@ proc installUpdate(dir, root: string; gate: uint): int =
   let m = verifyManifest(UpdatePublicKey,
     readBounded(root / PreparedManifest, MaxManifestBytes), readBounded(root / PreparedSignature, 128))
   if not m.hasInventory: raise newException(ValueError, "release lacks embedded inventory")
-  let stage = root / "payload"
+  let stage = handoffPayload(root)
   m.requireMatchingInventory(verifyInventory(UpdatePublicKey,
     readBounded(stage / InventoryName, MaxManifestBytes), readBounded(stage / InventoryProof, 128)))
-  let prior = readBounded(root / PreparedPrior, MaxManifestBytes)
+  let prior = readBounded(root / PreparedPrior, MaxPriorBytes)
   let proof = readBounded(root / PreparedPriorSignature, 128)
   let current = installedBuild()
   let previous = installedInventory(UpdatePublicKey, prior, proof, current)
@@ -100,7 +100,7 @@ proc main(): int =
     result = installUpdate(dir, root, gate)
     if result == 0:
       try:
-        removeDir(root / "payload")
+        removeDir(handoffPayload(root))
         for name in [PreparedManifest, PreparedSignature, PreparedPrior, PreparedPriorSignature]:
           removeFile(root / name)
       except OSError: discard

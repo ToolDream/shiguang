@@ -59,8 +59,12 @@ const
   Old = "old"
   Next = "next"
   Displaced = "displaced"
-  PriorBody = "previous.txt"
-  PriorProof = "previous.sig"
+  PreparedManifest* = "signed-manifest.txt"
+  PreparedSignature* = "signed-manifest.sig"
+  PreparedPrior* = "previous.txt"
+  PreparedPriorSignature* = "previous.sig"
+  PriorBody = PreparedPrior
+  PriorProof = PreparedPriorSignature
   Plan = "plan"
   Committed = "confirmed"
   Authorization = "signed.txt"
@@ -116,6 +120,22 @@ proc writeDurable*(path, bytes: string) =
     f.flushFile()
     if fsync(f.getFileHandle) != 0: raiseOSError(osLastError())
 
+proc prepareHandoff*(stage, body, signature, prior, proof: string): string =
+  # A failed launch may have left a partial or obsolete previous.* pair.
+  # Never overwrite or reuse it. The verified payload stays in its own directory.
+  result = createTempDir("launch-", "", stage.parentDir)
+  try:
+    writeDurable(result / PreparedManifest, body)
+    writeDurable(result / PreparedSignature, signature)
+    writeDurable(result / PreparedPrior, prior)
+    writeDurable(result / PreparedPriorSignature, proof)
+  except CatchableError:
+    removeDir(result)
+    raise
+
+proc handoffPayload*(root: string): string =
+  root.parentDir / "payload"
+
 proc atomicMove*(src, dest: string; replace: bool) =
   when defined(windows):
     if moveAtomic(newWideCString(src), newWideCString(dest),
@@ -136,7 +156,7 @@ proc interrupted*(dir: string): bool =
   let path = dir / JournalName
   dirExists(path) or fileExists(path) or symlinkExists(path)
 
-proc physicalIdentity(dir: string): string =
+proc physicalIdentity*(dir: string): string =
   when defined(windows):
     var storage: array[26, Utf16Char]
     let buf = cast[WideCString](addr storage[0])
@@ -146,6 +166,11 @@ proc physicalIdentity(dir: string): string =
   else:
     let id = getFileInfo(dir, followSymlink = false).id
     result = $id.device & "-" & $id.file
+
+when defined(windows):
+  proc moveRecoveryDir*(src, dest, identity: string) =
+    if moveOwnedDir(newWideCString(src), newWideCString(dest), newWideCString(identity)) == 0:
+      invalid("could not move the verified recovery directory")
 
 template whilePinned(path: string; body: untyped) =
   block:
@@ -182,6 +207,16 @@ proc cleanup(tx: InstallTransaction) =
   emptyDir(save)
   emptyDir(parent)
 
+proc ownedBytes*(dir, name: string; previous: openArray[UpdateFile]): string =
+  result = readBounded(dir / name, MaxPackageBytes, missing = true)
+  for file in previous:
+    if cmpIgnoreCase(file.name, name) == 0:
+      if result.len == 0: invalid("owned file is missing: " & name)
+      if file.size != result.len or file.digest != digest(result):
+        invalid("not an owned update file: " & name)
+      return
+  if result.len != 0: invalid("not an owned update file: " & name)
+
 proc prepareInstall*(dir, stage: string; manifest: VerifiedManifest;
                      previous: openArray[UpdateFile];
                      previousBody = ""; previousProof = ""): InstallTransaction =
@@ -193,9 +228,6 @@ proc prepareInstall*(dir, stage: string; manifest: VerifiedManifest;
     let stagePin = pinUpdateDir(stage)
     defer: unpinUpdateDir(stagePin)
   if interrupted(dir): invalid("unfinished update transaction")
-  var ownership = initTable[string, UpdateFile]()
-  for entry in previous:
-    if managedName(entry.name): ownership[entry.name.toLowerAscii()] = entry
   let temp = createTempDir(".sg-update-prepare-", "", dir)
   var plan = "shiguang-install/2\n" & physicalIdentity(dir) & "\n"
   result = InstallTransaction(dir: dir, work: dir / JournalName)
@@ -212,15 +244,8 @@ proc prepareInstall*(dir, stage: string; manifest: VerifiedManifest;
       let newBytes = readBounded(stage / entry.name, entry.size)
       if newBytes.len != entry.size or digest(newBytes) != entry.digest:
         invalid("staged file changed: " & entry.name)
-      let priorBytes = readBounded(dir / entry.name, MaxPackageBytes, missing = true)
+      let priorBytes = ownedBytes(dir, entry.name, previous)
       let priorHash = if priorBytes.len == 0: "-" else: digest(priorBytes)
-      let key = entry.name.toLowerAscii()
-      if priorBytes.len == 0 and key in ownership:
-        invalid("owned file is missing: " & entry.name)
-      if priorBytes.len != 0:
-        if key notin ownership or ownership[key].digest != priorHash or
-            ownership[key].size != priorBytes.len:
-          invalid("not an owned update file: " & entry.name)
       if priorHash == entry.digest: continue
       if priorBytes.len != 0:
         writeDurable(temp / Old / entry.name, priorBytes)
@@ -320,7 +345,7 @@ proc journalPrior*(dir, key: string): VerifiedManifest =
   let work = dir / JournalName
   plainDirectory(dir)
   plainDirectory(work)
-  verifyInventory(key, readBounded(work / PriorBody, MaxManifestBytes),
+  verifyPrior(key, readBounded(work / PriorBody, MaxPriorBytes),
     readBounded(work / PriorProof, 128))
 
 proc recoverInstall*(dir, key: string; requirePrior = false) =
